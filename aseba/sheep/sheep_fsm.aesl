@@ -1,0 +1,131 @@
+# ==============================================================================
+# THYMIO II - MAQUINA DE ESTADOS DA OVELHA (v3 - Alcance Max + Timeout 3s)
+# Estado 0 = PERDIDA (Azul) | Estado 1 = SEGUIR (Roxo) | Estado 2 = CURRAL (Verde)
+# ==============================================================================
+
+var state = 0
+var rand_val = 0
+var turn = 0
+var speed = 0
+var steer = 0
+var lost_ticks = 0            # Conta quantos ciclos (0.1s) esta sem ver o Pastor
+
+# Limites dos sensores
+var BLACK_LINE = 300
+var OBSTACLE = 2000
+var TARGET_DIST = 2600        # Distancia ideal ao Pastor (~8 cm)
+var DETECT_MIN = 120          # Sensibilidade maxima para ver o Pastor de mais longe
+var TIMEOUT_TICKS = 30        # 30 ciclos a 10Hz = 3 segundos ate desistir
+
+# Inicializacao
+call leds.top(0, 0, 32)       # Comeca Azul (Perdida)
+call prox.comm.enable(1)      # Ativa comunicacao IR
+timer.period[0] = 2000        # A cada 2s sorteia nova direcao
+
+# ==============================================================================
+# 1. TIMER: Sorteia uma direcao verdadeiramente aleatoria a cada 2 segundos
+# ==============================================================================
+onevent timer0
+    if state == 0 then
+        call math.rand(rand_val)
+        turn = rand_val / 360
+    end
+
+# ==============================================================================
+# 2. BOTOES: Para testar manualmente com apenas 1 Thymio
+# ==============================================================================
+onevent buttons
+    # Botao Central -> Simula captura pelo Pastor (Passa para Estado 1)
+    if button.center == 1 then
+        state = 1
+        lost_ticks = 0
+        call leds.top(32, 0, 32)  # Luz Roxa
+    end
+    # Botao Frente -> Reinicia para Perdida (Estado 0)
+    if button.forward == 1 then
+        state = 0
+        lost_ticks = 0
+        call leds.top(0, 0, 32)   # Luz Azul
+    end
+
+# ==============================================================================
+# 3. COMUNICACAO IR: Captura automatica quando o Pastor envia o codigo 1
+# ==============================================================================
+onevent prox.comm
+    if prox.comm.rx == 1 then
+        # Se estava perdida, passa a capturada; se ja estava, renova o timeout
+        state = 1
+        lost_ticks = 0
+        call leds.top(32, 0, 32)  # Luz Roxa
+    end
+
+# ==============================================================================
+# 4. CONTROLO DE MOVIMENTO (Sensores lidos 10x por segundo)
+# ==============================================================================
+onevent prox
+
+    # --- ESTADO 0: PERDIDA (Random Walk + Sensores Frente) ---
+    if state == 0 then
+        if prox.ground.delta[0] < BLACK_LINE or prox.ground.delta[1] < BLACK_LINE then
+            # Pisou a linha do curral -> Recua e roda
+            motor.left.target = -200
+            motor.right.target = 150
+        elseif prox.horizontal[0] > OBSTACLE or prox.horizontal[1] > OBSTACLE then
+            # Obstaculo a esquerda -> Vira forte a direita
+            motor.left.target = 180
+            motor.right.target = -180
+        elseif prox.horizontal[2] > OBSTACLE or prox.horizontal[3] > OBSTACLE or prox.horizontal[4] > OBSTACLE then
+            # Obstaculo a frente ou direita -> Vira forte a esquerda
+            motor.left.target = -180
+            motor.right.target = 180
+        else
+            # Caminho livre -> Passeia com curvas aleatorias reais
+            motor.left.target = 120 + turn
+            motor.right.target = 120 - turn
+        end
+
+    # --- ESTADO 1: CAPTURADA (Segue o Pastor ou desiste ao fim de 3s) ---
+    elseif state == 1 then
+        if prox.ground.delta[0] < BLACK_LINE and prox.ground.delta[1] < BLACK_LINE then
+            # Entrou no curral (linha preta) -> Passa para Estado 2
+            state = 2
+            call leds.top(0, 32, 0)   # Luz Verde
+
+        elseif prox.horizontal[0] > DETECT_MIN or prox.horizontal[1] > DETECT_MIN or prox.horizontal[2] > DETECT_MIN or prox.horizontal[3] > DETECT_MIN or prox.horizontal[4] > DETECT_MIN then
+            # Ve o Pastor num dos 5 sensores da frente -> Reinicia contador de perda!
+            lost_ticks = 0
+
+            speed = 200 + (TARGET_DIST - prox.horizontal[2]) / 10
+            if speed > 320 then speed = 320 end
+            if prox.horizontal[2] > TARGET_DIST then speed = 0 end
+
+            steer = ((prox.horizontal[3] + prox.horizontal[4]) - (prox.horizontal[0] + prox.horizontal[1])) / 6
+            motor.left.target = speed + steer
+            motor.right.target = speed - steer
+
+        else
+            # NAO ve o Pastor a frente -> Conta o tempo (10 ticks = 1 segundo)
+            lost_ticks = lost_ticks + 1
+
+            if lost_ticks >= TIMEOUT_TICKS then
+                # Passaram 3 segundos sem encontrar o Pastor -> Volta a ficar Perdida!
+                state = 0
+                lost_ticks = 0
+                call leds.top(0, 0, 32)   # Volta a Luz Azul
+            else
+                # Enquanto nao passam os 3s, roda a procura do Pastor
+                if prox.horizontal[5] > prox.horizontal[6] then
+                    motor.left.target = -160
+                    motor.right.target = 160
+                else
+                    motor.left.target = 160
+                    motor.right.target = -160
+                end
+            end
+        end
+
+    # --- ESTADO 2: GUARDADA NO CURRAL (Fica parada) ---
+    elseif state == 2 then
+        motor.left.target = 0
+        motor.right.target = 0
+    end
