@@ -1,20 +1,44 @@
 # ==============================================================================
-# THYMIO II - PASTOR DE TESTE (ML2: Emissao IR + Movimento Lento)
-# Botao Frente = Anda em frente | Esquerda/Direita = Curva | Centro = Parar
+# THYMIO II - PASTOR DE TESTE (ML2: Emissao IR + Movimento Lento + Re)
+# Frente: para se em marcha-atras, senao anda p/ frente
+# Tras: para se em marcha-a-frente, senao faz marcha-atras
+# Esquerda/Direita: curva suave | Centro: para
 # ==============================================================================
 
 var left_spd = 0
 var right_spd = 0
+var fwd_prev = 0
+var back_prev = 0
+var front_blocked = 0
+var back_blocked = 0
 
 call leds.top(32, 0, 0)       # Vermelho = Pastor
 call prox.comm.enable(1)      # Liga emissor IR
 prox.comm.tx = 1              # Emite continuamente o codigo de captura (1)
 
 onevent buttons
-    if button.forward == 1 then
-        left_spd = 130
-        right_spd = 130
+    if button.forward == 1 and fwd_prev == 0 then
+        if left_spd < 0 or right_spd < 0 then
+            left_spd = 0
+            right_spd = 0
+        else
+            left_spd = 130
+            right_spd = 130
+        end
     end
+    fwd_prev = button.forward
+
+    if button.backward == 1 and back_prev == 0 then
+        if left_spd > 0 or right_spd > 0 then
+            left_spd = 0
+            right_spd = 0
+        else
+            left_spd = -120
+            right_spd = -120
+        end
+    end
+    back_prev = button.backward
+
     if button.left == 1 then
         left_spd = 90
         right_spd = 150
@@ -29,7 +53,20 @@ onevent buttons
     end
 
 onevent prox
-    if prox.horizontal[2] > 2500 then
+    front_blocked = 0
+    back_blocked = 0
+
+    if prox.horizontal[0] > 2500 or prox.horizontal[1] > 2500 or prox.horizontal[2] > 2500 or prox.horizontal[3] > 2500 or prox.horizontal[4] > 2500 then
+        front_blocked = 1
+    end
+    if prox.horizontal[5] > 2500 or prox.horizontal[6] > 2500 then
+        back_blocked = 1
+    end
+
+    if (left_spd > 0 or right_spd > 0) and front_blocked == 1 then
+        motor.left.target = 0
+        motor.right.target = 0
+    elseif (left_spd < 0 or right_spd < 0) and back_blocked == 1 then
         motor.left.target = 0
         motor.right.target = 0
     else
