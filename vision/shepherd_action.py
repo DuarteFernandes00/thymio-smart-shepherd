@@ -27,6 +27,16 @@ FORWARD_SPEED = 80
 TURN_SPEED = 60
 TURN_TOLERANCE = 12  # Degrees.
 
+SHEPHERD_BEACON_PROGRAM = """
+call leds.top(26, 0, 0)
+call prox.comm.enable(1)
+prox.comm.tx = 1
+
+onevent speed
+    motor.left.target = event.args[0]
+    motor.right.target = event.args[1]
+"""
+
 
 @dataclass(frozen=True)
 class Action:
@@ -99,7 +109,7 @@ def select_robot(client, robot_id, endpoint):
 
 @contextmanager
 def connect_robot(robot_id=None, host=TDM_HOST, port=TDM_PORT):
-    """Set the shepherd's red light and provide its motor and button controls."""
+    """Start the shepherd's red light + IR beacon and provide motor controls."""
     if ClientAsync is None:
         raise RuntimeError("Install the robot interface with python -m pip install tdmclient.")
 
@@ -116,54 +126,52 @@ def connect_robot(robot_id=None, host=TDM_HOST, port=TDM_PORT):
         node = select_robot(client, robot_id, endpoint)
         robot_id = node.id_str
 
-        def write_variables(variables):
-            error = client.aw(node.set_variables(variables))
-            if error is not None:
-                raise RuntimeError(f"Thymio rejected {', '.join(variables)}: {error}")
-
         def send_wheels(wheels):
             left, right = wheels
-            write_variables({"motor.left.target": [left], "motor.right.target": [right]})
-
-        forward_was_pressed = None
-        start_requested = False
-
-        def on_variables_changed(_node, variables):
-            nonlocal forward_was_pressed, start_requested
-            if FORWARD_BUTTON in variables:
-                pressed = bool(variables[FORWARD_BUTTON][0])
-                if forward_was_pressed is False and pressed:
-                    start_requested = True
-                forward_was_pressed = pressed
+            print(f"-> sending wheels {wheels}", flush=True)
+            error = client.aw(node.send_events({"speed": [left, right]}))
+            print(f"<- sent wheels {wheels} (error={error})", flush=True)
+            if error is not None:
+                raise RuntimeError(f"Thymio rejected wheel speeds {wheels}: {error}")
 
         def take_start_press():
-            nonlocal start_requested
-            client.process_waiting_messages()
-            pressed = start_requested
-            start_requested = False
-            return pressed
+            return False
 
         try:
             lock = client.aw(node.lock())
         except NodeLockError as error:
             raise RuntimeError(f"Cannot take control of Thymio {robot_id}: {error}.") from error
         with lock:
-            # Old onboard code may still handle button events and overwrite the lamp or motors.
             error = client.aw(node.stop())
             if error is not None:
                 raise RuntimeError(f"Cannot stop the onboard program on Thymio {robot_id}: {error}")
-            send_wheels(STOP)
             try:
-                write_variables({"leds.top": [32, 0, 0]})
-                node.add_variables_changed_listener(on_variables_changed)
-                error = client.aw(node.watch(variables=True))
+                error = client.aw(node.register_events([("speed", 2)]))
                 if error is not None:
-                    raise RuntimeError(f"Cannot watch the Thymio forward button: {error}")
-                print(f"Thymio {robot_id} connected through {endpoint}. "
-                      "Onboard program stopped. Press its forward button to start.", flush=True)
+                    raise RuntimeError(f"Cannot register speed event on Thymio {robot_id}: {error}")
+                error = client.aw(node.compile(SHEPHERD_BEACON_PROGRAM))
+                if error is not None:
+                    raise RuntimeError(
+                        f"Cannot compile Shepherd IR beacon on Thymio {robot_id}: {error}"
+                    )
+                error = client.aw(node.run())
+                if error is not None:
+                    raise RuntimeError(
+                        f"Cannot start Shepherd IR beacon on Thymio {robot_id}: {error}"
+                    )
+                send_wheels(STOP)
+                print(
+                    f"Thymio {robot_id} connected through {endpoint}. "
+                    "Shepherd IR beacon active. Press SPACE in the video window to start.",
+                    flush=True,
+                )
                 yield RobotControls(send_wheels, take_start_press)
             finally:
-                send_wheels(STOP)
+                try:
+                    send_wheels(STOP)
+                except RuntimeError:
+                    pass
+                client.aw(node.stop())
 
 
 if __name__ == "__main__":
