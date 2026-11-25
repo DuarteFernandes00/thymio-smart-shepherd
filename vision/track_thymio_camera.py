@@ -34,11 +34,10 @@ RED_HIGH = ((172, RED_MIN_SATURATION, 70), (179, 255, 255))
 RED_GLOW = ((169, 105, 210), (179, 255, 255))
 BLUE = ((95, 90, 70), (135, 255, 255))
 GREEN = ((38, 90, 70), (88, 255, 255))
-PURPLE = ((136, 70, 70), (168, 255, 255))
-YELLOW_FRONT = ((20, 130, 120), (30, 255, 255))
+YELLOW = ((18, 120, 150), (34, 255, 255))
 MIN_RED_AREA = 180
 MIN_BLUE_AREA = 180
-MIN_PURPLE_AREA = 180
+MIN_YELLOW_AREA = 180
 MAX_MISSED_FRAMES = 15
 RED_LIGHT_MIN_AREA_RATIO = 0.45
 RED_LIGHT_MAX_DISTANCE_RATIO = 1.65
@@ -89,7 +88,7 @@ def marker_contours(mask, min_area):
 def front_from_shell(hsv, center, red_size):
     """Estimate heading from the white shell's straight rear edge."""
     bright = cv2.inRange(hsv[:, :, 2], 145, 255)
-    width = max(9, 2 * round(0.16 * red_size) + 1)
+    width = min(35, max(9, 2 * round(0.16 * red_size) + 1))
     kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (width, width))
     bright = cv2.morphologyEx(bright, cv2.MORPH_OPEN, kernel)
     closing = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
@@ -139,24 +138,13 @@ def find_front(frame, shepherd):
 
     center_x, center_y = shepherd.center
     size = max(shepherd.box[2:])
-    marker_radius = round(1.2 * size)
     radius = max(round(2.9 * size), round(0.48 * min(frame.shape[:2])))
     left = max(0, center_x - radius)
     top = max(0, center_y - radius)
     right = min(frame.shape[1], center_x + radius + 1)
     bottom = min(frame.shape[0], center_y + radius + 1)
     hsv = cv2.cvtColor(frame[top:bottom, left:right], cv2.COLOR_BGR2HSV)
-    mask = marker_mask(cv2.inRange(hsv, *YELLOW_FRONT), MARKER_KERNEL)
 
-    candidates = []
-    for marker, _ in marker_contours(mask, max(45, 0.012 * size ** 2)):
-        x, y = marker.center
-        front = (left + x, top + y)
-        if 0.35 * size <= dist(shepherd.center, front) <= marker_radius:
-            candidates.append((marker.area, front))
-    best = max(candidates, key=lambda candidate: candidate[0], default=None)
-    if best is not None:
-        return best[1]
     local_center = (center_x - left, center_y - top)
     front = front_from_shell(hsv, local_center, size)
     larger_scale = round(0.24 * min(hsv.shape[:2]))
@@ -209,7 +197,7 @@ class ThymioDetector:
         raw_red = cv2.bitwise_or(raw_red, cv2.inRange(hsv, *RED_GLOW))
         red_mask = marker_mask(raw_red, MARKER_KERNEL)
         blue_mask = marker_mask(cv2.inRange(hsv, *BLUE), MARKER_KERNEL)
-        purple_mask = marker_mask(cv2.inRange(hsv, *PURPLE), MARKER_KERNEL)
+        yellow_mask = marker_mask(cv2.inRange(hsv, *YELLOW), MARKER_KERNEL)
         raw_green = cv2.inRange(hsv, *GREEN)
 
         scale = min(frame.shape[:2]) / GREEN_REFERENCE_SIZE
@@ -225,12 +213,19 @@ class ThymioDetector:
 
         red_targets = [target for target, _ in marker_contours(red_mask, MIN_RED_AREA)]
         blue_targets = [target for target, _ in marker_contours(blue_mask, MIN_BLUE_AREA)]
-        purple_targets = [target for target, _ in marker_contours(purple_mask, MIN_PURPLE_AREA)]
+        yellow_targets = [target for target, _ in marker_contours(yellow_mask, MIN_YELLOW_AREA)]
         green_contours = marker_contours(green_mask, MIN_GREEN_AREA * scale ** 2)
         green_targets = [target for target, _ in green_contours]
 
         shepherd = self.select_shepherd(red_targets, max(frame.shape[:2]) * 0.25)
-        detections = FrameDetections(shepherd, blue_targets, green_targets, purple_targets)
+        if shepherd is not None:
+            sx, sy, sw, sh = shepherd.box
+            yellow_targets = [
+                t for t in yellow_targets
+                if not (sx <= t.center[0] <= sx + sw and sy <= t.center[1] <= sy + sh)
+            ]
+
+        detections = FrameDetections(shepherd, blue_targets, green_targets, yellow_targets)
         masks = None
         if include_masks:
             accepted_green = np.zeros_like(green_mask)
@@ -240,7 +235,7 @@ class ThymioDetector:
             masks = {
                 "Red": red_mask,
                 "Blue": blue_mask,
-                "Purple (Captured)": purple_mask,
+                "Yellow (Captured)": yellow_mask,
                 "Green sheep accepted": accepted_green,
             }
         return detections, masks
@@ -306,7 +301,7 @@ def draw_frame(frame, detections, front, action, driving, last_shepherd):
     for sheep in detections.green_sheep:
         draw_target(frame, sheep, "Green sheep", (80, 255, 80))
     for sheep in detections.captured_sheep:
-        draw_target(frame, sheep, "Captured", (255, 80, 255))
+        draw_target(frame, sheep, "Captured", (0, 230, 255))
     if action.target is not None:
         cv2.circle(frame, action.target.center, 11, (255, 255, 255), 2)
 
@@ -324,6 +319,7 @@ def draw_frame(frame, detections, front, action, driving, last_shepherd):
 
 def run_camera(stop_distance, controls=None):
     cap = cv2.VideoCapture(CAMERA_INDEX, CAMERA_BACKEND)
+    cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
     detector = ThymioDetector()
     show_masks = False
     started = False
@@ -346,7 +342,7 @@ def run_camera(stop_distance, controls=None):
                 if controls.take_start_press():
                     started = True
                 if not started:
-                    action = Action(STOP, "Press forward on Thymio to start", action.target)
+                    action = Action(STOP, "Press SPACE to start", action.target)
                 if action.wheels != previous_wheels:
                     controls.send_wheels(action.wheels)
                     previous_wheels = action.wheels
@@ -360,6 +356,11 @@ def run_camera(stop_distance, controls=None):
             key = cv2.waitKey(1) & 0xFF
             if key in (27, ord("q")):
                 return 0
+            if key in (32, 13):  # Space or Enter toggles start/pause
+                started = not started
+                if not started and controls is not None and previous_wheels != STOP:
+                    controls.send_wheels(STOP)
+                    previous_wheels = STOP
             try:
                 if cv2.getWindowProperty(VIDEO_WINDOW, cv2.WND_PROP_VISIBLE) < 1:
                     return 0
