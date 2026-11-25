@@ -18,63 +18,48 @@ var TARGET_DIST = 2600        # Distancia ideal ao Pastor (~8 cm)
 var DETECT_MIN = 120          # Sensibilidade maxima nos sensores frontais
 var TIMEOUT_TICKS = 30        # 30 ciclos a 10Hz = 3 segundos sem ver o Pastor
 
-# Subrotina auxiliar para aplicar a cor da classe quando em Estado 0
-sub set_lost_led
-    if SHEEP_CLASS == 1 then
-        call leds.top(0, 32, 0)   # Verde (classe verde)
-    else
-        call leds.top(0, 0, 32)   # Azul (classe azul)
-    end
-    call leds.circle(0, 0, 0, 0, 0, 0, 0, 0)
-
 # Inicializacao
 state = 0
-call set_lost_led
+if SHEEP_CLASS == 1 then
+    call leds.top(0, 32, 0)
+else
+    call leds.top(0, 0, 32)
+end
+call leds.circle(0, 0, 0, 0, 0, 0, 0, 0)
 call prox.comm.enable(1)      # Ativa comunicacao IR
 timer.period[0] = 2000        # A cada 2s sorteia nova direcao
 
-# ==============================================================================
-# 1. TIMER: Sorteia uma direcao aleatoria a cada 2 segundos no Estado 0
-# ==============================================================================
 onevent timer0
     if state == 0 then
         call math.rand(rand_val)
         turn = rand_val / 360
     end
 
-# ==============================================================================
-# 2. BOTOES: Para testar manualmente com 1 Thymio
-# ==============================================================================
 onevent buttons
-    # Botao Central -> Simula captura pelo Pastor (Passa para Estado 1)
     if button.center == 1 and state != 2 then
         state = 1
         lost_ticks = 0
-        call leds.top(32, 0, 32)  # Luz Roxa (Capturada)
+        call leds.top(32, 0, 32)
     end
-    # Botao Frente -> Reinicia para Perdida (Estado 0)
     if button.forward == 1 then
         state = 0
         lost_ticks = 0
-        call set_lost_led
+        call leds.circle(0, 0, 0, 0, 0, 0, 0, 0)
+        if SHEEP_CLASS == 1 then
+            call leds.top(0, 32, 0)
+        else
+            call leds.top(0, 0, 32)
+        end
     end
 
-# ==============================================================================
-# 3. COMUNICACAO IR: Captura automatica (ignora se ja estiver no curral)
-# ==============================================================================
 onevent prox.comm
     if state != 2 and prox.comm.rx == 1 then
         state = 1
         lost_ticks = 0
-        call leds.top(32, 0, 32)  # Luz Roxa (Capturada)
+        call leds.top(32, 0, 32)
     end
 
-# ==============================================================================
-# 4. CONTROLO DE MOVIMENTO (Sensores lidos 10x por segundo)
-# ==============================================================================
 onevent prox
-
-    # --- ESTADO 0: PERDIDA (Random Walk + Evasao de paredes e linhas pretas) ---
     if state == 0 then
         if prox.ground.delta[0] < BLACK_LINE or prox.ground.delta[1] < BLACK_LINE then
             motor.left.target = -200
@@ -90,10 +75,8 @@ onevent prox
             motor.right.target = 120 - turn
         end
 
-    # --- ESTADO 1: CAPTURADA (Segue o Pastor ou volta a Perdida apos 3s) ---
     elseif state == 1 then
         if prox.ground.delta[0] < BLACK_LINE and prox.ground.delta[1] < BLACK_LINE then
-            # Entrou no curral -> Estado 2 (desliga LED RGB para nao confundir a camera)
             state = 2
             motor.left.target = 0
             motor.right.target = 0
@@ -115,7 +98,12 @@ onevent prox
             if lost_ticks >= TIMEOUT_TICKS then
                 state = 0
                 lost_ticks = 0
-                call set_lost_led
+                call leds.circle(0, 0, 0, 0, 0, 0, 0, 0)
+                if SHEEP_CLASS == 1 then
+                    call leds.top(0, 32, 0)
+                else
+                    call leds.top(0, 0, 32)
+                end
             else
                 if prox.horizontal[5] > prox.horizontal[6] then
                     motor.left.target = -160
@@ -127,7 +115,6 @@ onevent prox
             end
         end
 
-    # --- ESTADO 2: GUARDADA NO CURRAL (Parada) ---
     elseif state == 2 then
         motor.left.target = 0
         motor.right.target = 0
