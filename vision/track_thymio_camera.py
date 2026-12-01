@@ -8,6 +8,7 @@ Click on the video to print the HSV of that spot (to tune the color ranges).
 
 import argparse
 import sys
+import time
 from dataclasses import dataclass
 from math import dist
 
@@ -56,6 +57,7 @@ GREEN_OPEN_SIZE = 13
 MIN_GREEN_AREA = 320
 MARKER_KERNEL = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
 
+RESEND_EVERY = 0.5  # Reenvia as rodas mesmo sem mudanca (se um comando se perder, o robo nao fica parado)
 VIDEO_WINDOW = "Thymio Camera control"
 MASK_WINDOW = "Color masks"
 
@@ -324,6 +326,7 @@ def run_camera(stop_distance, controls=None):
     started = False
     previous_wheels = STOP
     previous_beacon = BEACON_OFF
+    last_wheels_sent = 0.0
     previous_status = None
     try:
         if not cap.isOpened():
@@ -349,9 +352,11 @@ def run_camera(stop_distance, controls=None):
                     controls.send_beacon(action.beacon)
                     print(f"   ({action.label})", flush=True)
                     previous_beacon = action.beacon
-                if action.wheels != previous_wheels:
+                now_t = time.monotonic()
+                if action.wheels != previous_wheels or now_t - last_wheels_sent > RESEND_EVERY:
                     controls.send_wheels(action.wheels)
                     previous_wheels = action.wheels
+                    last_wheels_sent = now_t
             else:
                 action = controller.step(detections, front, stop_distance)
 

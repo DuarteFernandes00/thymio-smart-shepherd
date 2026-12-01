@@ -37,6 +37,7 @@ NEAR_CAPTURE_CM = 28       # Roxo a menos disto do pastor conta como "ovelha cap
 RETURN_CM = 30             # Escolta: ovelha mais longe do que isto -> pastor VOLTA atras dela (IR=1)
 RESUME_CM = 19             # ...e so (re)comeca a escolta quando ela esta a menos disto (ela ja o ve)
 CORRAL_RADIUS_CM = 10      # Zona do curral (a volta do centro do ArUco do curral)
+PASS_INSIDE_CM = 10        # Ao atravessar: so larga quando a ovelha chega a menos disto (mais fundo)
 SHEEP_INSIDE_CM = 14       # Ovelha conta como "dentro" a menos disto do centro do curral
 DETOUR_CM = 13             # Desvio lateral para contornar a ovelha
 
@@ -352,8 +353,8 @@ class ShepherdController:
             if (dist(shepherd.center, corral.center) <= corral_radius
                     and angle_to_corral is not None and abs(angle_to_corral) <= PASS_ALIGN_ANGLE
                     and sheep_behind):
-                # Virado para o curral e com a ovelha atras: atravessa
-                self.corral_zone = max(SHEEP_INSIDE_CM * ppc, 0.75 * max(corral.box[2:]))
+                # Virado para o curral e com a ovelha atras: atravessa e puxa-a ate mais ao centro
+                self.corral_zone = PASS_INSIDE_CM * ppc
                 self._enter("passing", now)
                 return Action((ESCORT_SPEED, ESCORT_SPEED), f"Passing {self.carrying_class} corral [IR=3]",
                               corral, beacon=BEACON_ESCORT)
