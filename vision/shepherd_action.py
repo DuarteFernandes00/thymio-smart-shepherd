@@ -52,6 +52,7 @@ ESCORT_PIVOT_ANGLE = 20    # Na escolta roda no sitio mais cedo (curvas largas a
 STEER_GAIN = 2.0           # Diferenca entre rodas por grau de erro
 PASS_ALIGN_ANGLE = 40      # So atravessa o curral se estiver virado para ele (graus)
 REAR_AIM_CM = 18           # Ovelha a andar: aponta para este ponto ATRAS dela (sensores traseiros)
+REAR_AIM_RANGE_CM = 50     # So tenta ir por tras quando ja esta a menos disto (longe vai direto a ela)
 MIN_SHEEP_SPEED_CM_S = 1.2 # Abaixo disto considera a ovelha parada (sem direcao de movimento)
 ORBIT_AFTER = 2.0          # Segundos "In range" sem captura -> dá a volta a ovelha
 ORBIT_STEP_DEG = 40        # Quanto avanca a volta de cada vez
@@ -183,6 +184,8 @@ class ShepherdController:
         self.corral_zone = 0.0
         self.returning = False
         self.track: list[tuple[float, float, float]] = []   # (t, x, y) da ovelha alvo
+        self.heading: tuple[float, float] | None = None
+        self.heading_time = 0.0
         self.in_range_since: float | None = None
         self.orbiting = False
         self.join_until = 0.0
@@ -196,13 +199,13 @@ class ShepherdController:
         self.track.append((now, x, y))
         self.track = [p for p in self.track if now - p[0] <= 1.5]
         t0, x0, y0 = self.track[0]
-        if now - t0 < 0.8:
-            return None
         dx, dy = x - x0, y - y0
-        if hypot(dx, dy) / (now - t0) < MIN_SHEEP_SPEED_CM_S * ppc:
-            return None
+        if now - t0 < 0.8 or hypot(dx, dy) / (now - t0) < MIN_SHEEP_SPEED_CM_S * ppc:
+            # Sem movimento claro: mantem a ultima direcao durante um bocado (evita oscilar)
+            return self.heading if now - self.heading_time < 0.7 else None
         n = hypot(dx, dy)
-        return dx / n, dy / n
+        self.heading, self.heading_time = (dx / n, dy / n), now
+        return self.heading
 
     def _enter(self, state, now):
         print(f"[{now:8.1f}] pastor: {self.state} -> {state}", flush=True)
@@ -407,7 +410,7 @@ class ShepherdController:
 
         # Ovelha a andar: aponta para tras dela (ela nao se desvia e os sensores de tras recebem o IR)
         aim, how = target, ""
-        if heading is not None:
+        if heading is not None and distance <= REAR_AIM_RANGE_CM * ppc:
             hx, hy = heading
             aim = Waypoint((round(target.center[0] - hx * REAR_AIM_CM * ppc),
                             round(target.center[1] - hy * REAR_AIM_CM * ppc)))
