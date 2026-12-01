@@ -1,9 +1,9 @@
-"""Detect one red shepherd and blue/green/purple sheep from a camera.
+"""Detect ArUco shepherd + corrals and blue/green/captured sheep from a camera.
 
 Run with: python vision/track_thymio_camera.py
-Connect the red Thymio and press its forward button to start driving.
-Use --preview to view the camera and wheel commands without connecting.
-Press M to inspect the color masks, or Q / Esc to quit.
+Use --preview to view detections and commands without connecting.
+Keys: S = start/pause | R = reset shepherd state | M = color masks | Q / Esc = quit.
+Click on the video to print the HSV of that spot (to tune the color ranges).
 """
 
 import argparse
@@ -15,8 +15,17 @@ import cv2
 import numpy as np
 
 from config import CAMERA_URL
-from shepherd_marker import ShepherdMarker
-from shepherd_action import STOP, TDM_HOST, TDM_PORT, Action, choose_action, connect_robot
+from shepherd_action import (
+    BEACON_OFF,
+    STOP,
+    TDM_HOST,
+    TDM_PORT,
+    Action,
+    ShepherdController,
+    connect_robot,
+    px_per_cm,
+)
+from shepherd_marker import ArenaMarkers
 
 if sys.platform == "win32":
     CAMERA_INDEX = 0  # Camo virtual camera.
@@ -28,22 +37,20 @@ else:
     CAMERA_INDEX = CAMERA_URL
     CAMERA_BACKEND = cv2.CAP_ANY
 
-# OpenCV HSV: H=0..179, S and V=0..255. Red wraps around H=0.
+# OpenCV HSV: H=0..179, S and V=0..255.
 RED_MIN_SATURATION = 160
 RED_LOW = ((0, RED_MIN_SATURATION, 70), (8, 255, 255))
 RED_HIGH = ((172, RED_MIN_SATURATION, 70), (179, 255, 255))
-RED_GLOW = ((169, 105, 210), (179, 255, 255))
-BLUE = ((95, 90, 70), (135, 255, 255))
+# Medido nas capturas de 1 Dez: a carapaca fica pouco saturada (S mediano ~60), mas o H separa bem
+# (azul ~123, roxo ~141). Por isso S minimo baixo e a separacao faz-se pelo H.
+BLUE = ((96, 35, 140), (130, 255, 255))
 GREEN = ((38, 90, 70), (88, 255, 255))
-YELLOW = ((16, 65, 210), (36, 255, 255))
-YELLOW_CLOSE_KERNEL = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (13, 13))
-MIN_RED_AREA = 500
-MIN_BLUE_AREA = 350
-MIN_YELLOW_AREA = 600
-MAX_MISSED_FRAMES = 15
-RED_LIGHT_MIN_AREA_RATIO = 0.45
-RED_LIGHT_MAX_DISTANCE_RATIO = 1.65
+PURPLE = ((134, 40, 140), (168, 255, 255))
+LED_CLOSE_KERNEL = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (13, 13))
 
+SHEPHERD_IGNORE_CM = 6.5  # Cores a menos disto do centro do pastor sao reflexos no proprio pastor
+MIN_BLUE_AREA = 250
+MIN_PURPLE_AREA = 550
 GREEN_REFERENCE_SIZE = 720
 GREEN_OPEN_SIZE = 13
 MIN_GREEN_AREA = 320
@@ -51,8 +58,6 @@ MARKER_KERNEL = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
 
 VIDEO_WINDOW = "Thymio Camera control"
 MASK_WINDOW = "Color masks"
-BLACK_NOSE_MAX_V = 75
-MIN_NOSE_AREA = 60
 
 
 @dataclass(frozen=True)
@@ -73,6 +78,8 @@ class FrameDetections:
     green_sheep: list[Detection]
     captured_sheep: list[Detection]
     front: tuple[int, int] | None = None
+    blue_corral: Detection | None = None
+    green_corral: Detection | None = None
 
 
 def marker_mask(mask, open_kernel):
@@ -90,134 +97,16 @@ def marker_contours(mask, min_area):
     return results
 
 
-def front_from_shell(hsv, center, red_size):
-    """Estimate heading from the white shell's straight rear edge."""
-    bright = cv2.inRange(hsv[:, :, 2], 145, 255)
-    width = min(35, max(9, 2 * round(0.16 * red_size) + 1))
-    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (width, width))
-    bright = cv2.morphologyEx(bright, cv2.MORPH_OPEN, kernel)
-    closing = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
-    bright = cv2.morphologyEx(bright, cv2.MORPH_CLOSE, closing)
-    contours, _ = cv2.findContours(bright, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+def keep_dominant_color(a_targets, b_targets, min_near=110):
+    """O mesmo robo pode aparecer com duas cores (ex.: o brilho azul no chao de madeira parece roxo).
+    Quando um blob de cada cor esta no mesmo sitio, fica so o maior."""
+    def near(a, b):
+        size = max(a.box[2], a.box[3], b.box[2], b.box[3])
+        return dist(a.center, b.center) <= max(min_near, 0.8 * size)
+    keep_a = [a for a in a_targets if all(not near(a, b) or a.area >= b.area for b in b_targets)]
+    keep_b = [b for b in b_targets if all(not near(a, b) or b.area > a.area for a in a_targets)]
+    return keep_a, keep_b
 
-    for contour in sorted(contours, key=cv2.contourArea, reverse=True):
-        if cv2.contourArea(contour) < 0.5 * red_size ** 2:
-            break
-        hull = cv2.convexHull(contour)
-        if cv2.pointPolygonTest(hull, center, False) < 0:
-            continue
-        if cv2.contourArea(contour) < 0.93 * cv2.contourArea(hull):
-            continue
-        body_center, sides, _ = cv2.minAreaRect(hull)
-        short, long = sorted(sides)
-        if short < 0.75 * red_size or long > min(4.5 * red_size, 1.35 * short):
-            continue
-
-        shell_pixels = np.zeros_like(bright)
-        cv2.drawContours(shell_pixels, [contour], -1, 255, cv2.FILLED)
-        neutral = cv2.inRange(hsv, (0, 0, 145), (179, 105, 255))
-        if cv2.countNonZero(cv2.bitwise_and(shell_pixels, neutral)) < 0.25 * cv2.countNonZero(shell_pixels):
-            continue
-
-        outline = cv2.approxPolyDP(hull, 0.012 * cv2.arcLength(hull, True), True).reshape(-1, 2)
-        if len(outline) < 6:
-            continue
-        edges = [(dist(a, b), a, b) for a, b in zip(outline, np.roll(outline, -1, axis=0))]
-        edges.sort(key=lambda edge: edge[0], reverse=True)
-        length, start, end = edges[0]
-        if length < max(0.75 * short, 1.12 * edges[1][0]):
-            continue
-
-        dx, dy = end - start
-        inward = np.array([-dy, dx], dtype=float)
-        if np.dot(inward, np.asarray(body_center) - (start + end) / 2) < 0:
-            inward = -inward
-        return tuple(round(value) for value in np.asarray(center) + inward / 2)
-
-    return None
-
-
-
-
-def find_front(frame, shepherd):
-    if shepherd is None:
-        return None
-
-    center_x, center_y = shepherd.center
-    size = max(shepherd.box[2:])
-    radius = max(round(2.5 * size), 280)
-    left = max(0, center_x - radius)
-    top = max(0, center_y - radius)
-    right = min(frame.shape[1], center_x + radius + 1)
-    bottom = min(frame.shape[0], center_y + radius + 1)
-    hsv = cv2.cvtColor(frame[top:bottom, left:right], cv2.COLOR_BGR2HSV)
-    roi_h, roi_w = hsv.shape[:2]
-
-    # 1. Try dark/black nose marker first (must sit on the bright white shell).
-    dark = cv2.inRange(hsv[:, :, 2], 0, BLACK_NOSE_MAX_V)
-    dark = cv2.morphologyEx(dark, cv2.MORPH_OPEN, MARKER_KERNEL)
-    contours, _ = cv2.findContours(dark, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    ring_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15))
-    best = None
-    best_area = 0
-    for contour in contours:
-        area = cv2.contourArea(contour)
-        if not (MIN_NOSE_AREA <= area <= size * size * 0.25) or area <= best_area:
-            continue
-        x, y, w, h = cv2.boundingRect(contour)
-        # Ignore background shadows touching the edge of the search window.
-        if x <= 2 or y <= 2 or x + w >= roi_w - 2 or y + h >= roi_h - 2:
-            continue
-        candidate = (left + x + w // 2, top + y + h // 2)
-        if dist(candidate, shepherd.center) < 35:
-            continue
-        # Verify the dark patch is surrounded by the bright white shell (not dark floor).
-        blob_mask = np.zeros((roi_h, roi_w), dtype=np.uint8)
-        cv2.drawContours(blob_mask, [contour], -1, 255, cv2.FILLED)
-        ring = cv2.subtract(cv2.dilate(blob_mask, ring_kernel), blob_mask)
-        bright_ring = cv2.inRange(hsv[:, :, 2], 140, 255)
-        ring_pixels = cv2.countNonZero(ring)
-        if ring_pixels == 0 or cv2.countNonZero(cv2.bitwise_and(bright_ring, ring)) / ring_pixels < 0.70:
-            continue
-        best = candidate
-        best_area = area
-    if best is not None:
-        return best
-    # 2. Fallback to white-shell rear edge detection.
-    local_center = (center_x - left, center_y - top)
-    front = front_from_shell(hsv, local_center, size)
-    larger_scale = round(0.24 * min(hsv.shape[:2]))
-    if front is None and larger_scale > size:
-        front = front_from_shell(hsv, local_center, larger_scale)
-    return (left + front[0], top + front[1]) if front is not None else None
-
-def combine_red_lights(target, targets):
-    """Enclose the selected red light and its nearby matching light, if visible."""
-    x, y, width, height = target.box
-    companion = None
-    closest_distance = float("inf")
-    for candidate in targets:
-        if candidate is target:
-            continue
-        area_ratio = min(target.area, candidate.area) / max(target.area, candidate.area)
-        if area_ratio < RED_LIGHT_MIN_AREA_RATIO:
-            continue
-        _, _, other_width, other_height = candidate.box
-        smaller_side = min(width, height, other_width, other_height)
-        distance = dist(target.center, candidate.center)
-        if distance <= smaller_side * RED_LIGHT_MAX_DISTANCE_RATIO and distance < closest_distance:
-            companion = candidate
-            closest_distance = distance
-
-    if companion is None:
-        return target
-
-    other_x, other_y, other_width, other_height = companion.box
-    left = min(x, other_x)
-    top = min(y, other_y)
-    right = max(x + width, other_x + other_width)
-    bottom = max(y + height, other_y + other_height)
-    return Detection((left, top, right - left, bottom - top), target.area + companion.area)
 
 def merge_nearby_detections(targets, distance_ratio=1.35):
     """Merge nearby blobs belonging to the same robot (e.g., left/right top LEDs)."""
@@ -242,25 +131,25 @@ def merge_nearby_detections(targets, distance_ratio=1.35):
             if changed:
                 break
     return merged
+
+
 class ThymioDetector:
-    """Return current-frame detections and keep the last red target for reacquisition."""
+    """Detect ArUco shepherd/corrals and HSV sheep."""
 
     def __init__(self):
-        self.last_shepherd = None
-        self.marker = ShepherdMarker()
-        self.missed_frames = 0
+        self.markers = ArenaMarkers()
         self.green_kernel_size = 0
         self.green_kernel = None
 
     def detect(self, frame, include_masks=False):
         hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
-        raw_red = cv2.bitwise_or(cv2.inRange(hsv, *RED_LOW), cv2.inRange(hsv, *RED_HIGH))
-        raw_red = cv2.bitwise_or(raw_red, cv2.inRange(hsv, *RED_GLOW))
-        red_mask = marker_mask(raw_red, MARKER_KERNEL)
-        blue_mask = marker_mask(cv2.inRange(hsv, *BLUE), MARKER_KERNEL)
-        raw_yellow = cv2.inRange(hsv, *YELLOW)
-        yellow_mask = cv2.morphologyEx(raw_yellow, cv2.MORPH_OPEN, MARKER_KERNEL)
-        yellow_mask = cv2.morphologyEx(yellow_mask, cv2.MORPH_CLOSE, YELLOW_CLOSE_KERNEL)
+        raw_blue = cv2.inRange(hsv, *BLUE)
+        blue_mask = cv2.morphologyEx(raw_blue, cv2.MORPH_OPEN, MARKER_KERNEL)
+        blue_mask = cv2.morphologyEx(blue_mask, cv2.MORPH_CLOSE, LED_CLOSE_KERNEL)
+
+        raw_purple = cv2.inRange(hsv, *PURPLE)
+        purple_mask = cv2.morphologyEx(raw_purple, cv2.MORPH_OPEN, MARKER_KERNEL)
+        purple_mask = cv2.morphologyEx(purple_mask, cv2.MORPH_CLOSE, LED_CLOSE_KERNEL)
         raw_green = cv2.inRange(hsv, *GREEN)
 
         scale = min(frame.shape[:2]) / GREEN_REFERENCE_SIZE
@@ -274,26 +163,64 @@ class ThymioDetector:
             self.green_kernel_size = kernel_size
         green_mask = marker_mask(raw_green, self.green_kernel)
 
-        red_targets = [target for target, _ in marker_contours(red_mask, MIN_RED_AREA)]
-        blue_targets = [target for target, _ in marker_contours(blue_mask, MIN_BLUE_AREA)]
-        yellow_targets = [target for target, _ in marker_contours(yellow_mask, MIN_YELLOW_AREA)]
-        green_contours = marker_contours(green_mask, MIN_GREEN_AREA * scale ** 2)
-        green_targets = [target for target, _ in green_contours]
+        blue_targets = merge_nearby_detections(
+            [target for target, _ in marker_contours(blue_mask, 140)],
+            distance_ratio=1.5,
+        )
+        blue_targets = [t for t in blue_targets if t.area >= MIN_BLUE_AREA]
 
-        found = self.marker.find(frame)
-        shepherd, front = (Detection(found[0], found[1]), found[2]) if found else (None, None)
+        purple_targets = merge_nearby_detections(
+            [target for target, _ in marker_contours(purple_mask, 140)],
+            distance_ratio=1.5,
+        )
+        purple_targets = [t for t in purple_targets if t.area >= MIN_PURPLE_AREA]
+
+        blue_targets, purple_targets = keep_dominant_color(blue_targets, purple_targets)
+
+        green_contours = marker_contours(green_mask, MIN_GREEN_AREA * scale ** 2)
+        green_targets = merge_nearby_detections(
+            [target for target, _ in green_contours],
+            distance_ratio=2.2,
+        )
+        green_targets = [g for g in green_targets if g.area >= MIN_GREEN_AREA * scale ** 2]
+        green_targets, purple_targets = keep_dominant_color(green_targets, purple_targets)
+
+        found_shepherd, found_blue_corral, found_green_corral = self.markers.find_all(frame)
+        shepherd, front = (
+            (Detection(found_shepherd[0], found_shepherd[1]), found_shepherd[2])
+            if found_shepherd
+            else (None, None)
+        )
+        blue_corral = Detection(*found_blue_corral) if found_blue_corral else None
+        green_corral = Detection(*found_green_corral) if found_green_corral else None
+
         if shepherd is not None:
             sx, sy = shepherd.center
-            ignore_radius = max(shepherd.box[2:]) * 1.6
-            yellow_targets = [
-                t for t in yellow_targets
-                if dist(t.center, (sx, sy)) > ignore_radius
-            ]
-        yellow_targets = merge_nearby_detections(yellow_targets)
-        
-        detections = FrameDetections(shepherd, blue_targets, green_targets, yellow_targets, front)
+            shepherd_ignore = SHEPHERD_IGNORE_CM * px_per_cm(shepherd)
+            blue_targets = [t for t in blue_targets if dist(t.center, (sx, sy)) > shepherd_ignore]
+            green_targets = [t for t in green_targets if dist(t.center, (sx, sy)) > shepherd_ignore]
+            purple_targets = [t for t in purple_targets if dist(t.center, (sx, sy)) > shepherd_ignore]
+
+        for corral in (blue_corral, green_corral):
+            if corral is not None:
+                cx, cy = corral.center
+                corral_ignore = max(corral.box[2:]) * 0.5  # so blobs mesmo em cima do papel
+                blue_targets = [t for t in blue_targets if dist(t.center, (cx, cy)) > corral_ignore]
+                green_targets = [t for t in green_targets if dist(t.center, (cx, cy)) > corral_ignore]
+
+        detections = FrameDetections(
+            shepherd,
+            blue_targets,
+            green_targets,
+            purple_targets,
+            front,
+            blue_corral,
+            green_corral,
+        )
         masks = None
         if include_masks:
+            raw_red = cv2.bitwise_or(cv2.inRange(hsv, *RED_LOW), cv2.inRange(hsv, *RED_HIGH))
+            red_mask = marker_mask(raw_red, MARKER_KERNEL)
             accepted_green = np.zeros_like(green_mask)
             cv2.drawContours(
                 accepted_green, [contour for _, contour in green_contours], -1, 255, cv2.FILLED
@@ -301,28 +228,10 @@ class ThymioDetector:
             masks = {
                 "Red": red_mask,
                 "Blue": blue_mask,
-                "Yellow (Captured)": yellow_mask,
+                "Purple (Captured)": purple_mask,
                 "Green sheep accepted": accepted_green,
             }
         return detections, masks
-
-    def select_shepherd(self, targets, max_jump):
-        if not targets:
-            self.missed_frames += 1
-            if self.missed_frames > MAX_MISSED_FRAMES:
-                self.last_shepherd = None
-            return None
-
-        target = max(targets, key=lambda candidate: candidate.area)
-        if self.last_shepherd is not None:
-            old_center = self.last_shepherd.center
-            nearest = min(targets, key=lambda candidate: dist(candidate.center, old_center))
-            if dist(nearest.center, old_center) < max_jump:
-                target = nearest
-        target = combine_red_lights(target, targets)
-        self.last_shepherd = target
-        self.missed_frames = 0
-        return target
 
 
 def draw_target(frame, target, label, color):
@@ -350,7 +259,12 @@ def show_color_masks(masks):
     cv2.imshow(MASK_WINDOW, np.vstack((np.hstack(tiles[:2]), np.hstack(tiles[2:]))))
 
 
-def draw_frame(frame, detections, front, action, driving, last_shepherd):
+def draw_frame(frame, detections, front, action, driving):
+    if detections.blue_corral is not None:
+        draw_target(frame, detections.blue_corral, "Blue corral [ID 1]", (255, 130, 0))
+    if detections.green_corral is not None:
+        draw_target(frame, detections.green_corral, "Green corral [ID 2]", (0, 200, 0))
+
     shepherd = detections.shepherd
     if shepherd is not None:
         if action.target is not None:
@@ -358,9 +272,7 @@ def draw_frame(frame, detections, front, action, driving, last_shepherd):
         if front is not None:
             cv2.arrowedLine(frame, shepherd.center, front, (0, 255, 255), 2)
             cv2.circle(frame, front, 5, (0, 255, 255), cv2.FILLED)
-        draw_target(frame, shepherd, "Red shepherd", (80, 80, 255))
-    elif last_shepherd is not None:
-        draw_target(frame, last_shepherd, "Red shepherd last seen", (0, 165, 255))
+        draw_target(frame, shepherd, "Shepherd [ID 0]", (80, 80, 255))
 
     for sheep in detections.blue_sheep:
         draw_target(frame, sheep, "Blue sheep", (255, 170, 60))
@@ -371,10 +283,12 @@ def draw_frame(frame, detections, front, action, driving, last_shepherd):
     if action.target is not None:
         cv2.circle(frame, action.target.center, 11, (255, 255, 255), 2)
 
-    counts = (f"Shepherd {int(shepherd is not None)}  |  "
-              f"Blue {len(detections.blue_sheep)}  |  "
-              f"Green {len(detections.green_sheep)}  |  "
-              f"Captured {len(detections.captured_sheep)}")
+    counts = (
+        f"Shepherd {int(shepherd is not None)} | "
+        f"Blue {len(detections.blue_sheep)} | "
+        f"Green {len(detections.green_sheep)} | "
+        f"Captured {len(detections.captured_sheep)}"
+    )
     mode = "Drive" if driving else "Preview"
     left, right = action.wheels
     status = f"{mode} | {action.label} | L {left} R {right}"
@@ -383,13 +297,34 @@ def draw_frame(frame, detections, front, action, driving, last_shepherd):
         cv2.putText(frame, line, (12, y), cv2.FONT_HERSHEY_SIMPLEX, 0.58, (255, 255, 255), 2)
 
 
+def print_hsv_at_click(event, x, y, flags, param):
+    """Clique no video: imprime o HSV mediano a volta do ponto (para afinar as cores)."""
+    frame = param.get("frame")
+    if event != cv2.EVENT_LBUTTONDOWN or frame is None:
+        return
+    patch = frame[max(0, y - 3):y + 4, max(0, x - 3):x + 4]
+    h, s, v = np.median(cv2.cvtColor(patch, cv2.COLOR_BGR2HSV).reshape(-1, 3), axis=0)
+    print(
+        f"HSV em ({x},{y}): H={h:.0f} S={s:.0f} V={v:.0f}   "
+        f"[BLUE H {BLUE[0][0]}-{BLUE[1][0]} | PURPLE H {PURPLE[0][0]}-{PURPLE[1][0]} "
+        f"S>={PURPLE[0][1]} V>={PURPLE[0][2]}]",
+        flush=True,
+    )
+
+
 def run_camera(stop_distance, controls=None):
     cap = cv2.VideoCapture(CAMERA_INDEX, CAMERA_BACKEND)
     cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
     detector = ThymioDetector()
+    controller = ShepherdController()
+    cv2.namedWindow(VIDEO_WINDOW)
+    clicked = {"frame": None}
+    cv2.setMouseCallback(VIDEO_WINDOW, print_hsv_at_click, clicked)
     show_masks = False
     started = False
     previous_wheels = STOP
+    previous_beacon = BEACON_OFF
+    previous_status = None
     try:
         if not cap.isOpened():
             print(f"Cannot open camera {CAMERA_INDEX}. Check config.py and DroidCam.")
@@ -403,18 +338,30 @@ def run_camera(stop_distance, controls=None):
 
             detections, masks = detector.detect(frame, include_masks=show_masks)
             front = detections.front
-            action = choose_action(detections, front, stop_distance)
+
             if controls is not None:
-                if controls.take_start_press():
-                    started = True
+                controls.poll()
                 if not started:
-                    action = Action(STOP, "Press S to start", action.target)
+                    action = Action(STOP, "Press S to start", beacon=BEACON_OFF)
+                else:
+                    action = controller.step(detections, front, stop_distance)
+                if action.beacon != previous_beacon:
+                    controls.send_beacon(action.beacon)
+                    print(f"   ({action.label})", flush=True)
+                    previous_beacon = action.beacon
                 if action.wheels != previous_wheels:
                     controls.send_wheels(action.wheels)
                     previous_wheels = action.wheels
+            else:
+                action = controller.step(detections, front, stop_distance)
 
-            draw_frame(frame, detections, front, action, controls is not None,
-                       detector.last_shepherd)
+            clicked["frame"] = frame.copy()  # copia sem desenhos, para o clique de HSV
+            # Escreve no terminal sempre que o "o que o pastor esta a fazer" muda
+            status = action.label.split(" | ")[0]
+            if status != previous_status:
+                print(f"   estado: {action.label}", flush=True)
+                previous_status = status
+            draw_frame(frame, detections, front, action, controls is not None)
             cv2.imshow(VIDEO_WINDOW, frame)
             if masks is not None:
                 show_color_masks(masks)
@@ -422,11 +369,15 @@ def run_camera(stop_distance, controls=None):
             key = cv2.waitKey(1) & 0xFF
             if key in (27, ord("q")):
                 return 0
-            if key == ord("s"): # Space or Enter toggles start/pause
+            if key == ord("s"):
                 started = not started
-                if not started and controls is not None and previous_wheels != STOP:
-                    controls.send_wheels(STOP)
-                    previous_wheels = STOP
+                if not started and controls is not None:
+                    if previous_wheels != STOP:
+                        controls.send_wheels(STOP)
+                        previous_wheels = STOP
+            if key == ord("r"):
+                controller.reset()
+                print("Shepherd state reset to hunting.", flush=True)
             try:
                 if cv2.getWindowProperty(VIDEO_WINDOW, cv2.WND_PROP_VISIBLE) < 1:
                     return 0
