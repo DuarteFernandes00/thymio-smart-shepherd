@@ -15,6 +15,7 @@ import cv2
 import numpy as np
 
 from config import CAMERA_URL
+from shepherd_marker import ShepherdMarker
 from shepherd_action import STOP, TDM_HOST, TDM_PORT, Action, choose_action, connect_robot
 
 if sys.platform == "win32":
@@ -71,6 +72,7 @@ class FrameDetections:
     blue_sheep: list[Detection]
     green_sheep: list[Detection]
     captured_sheep: list[Detection]
+    front: tuple[int, int] | None = None
 
 
 def marker_mask(mask, open_kernel):
@@ -245,6 +247,7 @@ class ThymioDetector:
 
     def __init__(self):
         self.last_shepherd = None
+        self.marker = ShepherdMarker()
         self.missed_frames = 0
         self.green_kernel_size = 0
         self.green_kernel = None
@@ -277,7 +280,8 @@ class ThymioDetector:
         green_contours = marker_contours(green_mask, MIN_GREEN_AREA * scale ** 2)
         green_targets = [target for target, _ in green_contours]
 
-        shepherd = self.select_shepherd(red_targets, max(frame.shape[:2]) * 0.25)
+        found = self.marker.find(frame)
+        shepherd, front = (Detection(found[0], found[1]), found[2]) if found else (None, None)
         if shepherd is not None:
             sx, sy = shepherd.center
             ignore_radius = max(shepherd.box[2:]) * 1.6
@@ -287,7 +291,7 @@ class ThymioDetector:
             ]
         yellow_targets = merge_nearby_detections(yellow_targets)
         
-        detections = FrameDetections(shepherd, blue_targets, green_targets, yellow_targets)
+        detections = FrameDetections(shepherd, blue_targets, green_targets, yellow_targets, front)
         masks = None
         if include_masks:
             accepted_green = np.zeros_like(green_mask)
@@ -398,7 +402,7 @@ def run_camera(stop_distance, controls=None):
                 return 1
 
             detections, masks = detector.detect(frame, include_masks=show_masks)
-            front = find_front(frame, detections.shepherd)
+            front = detections.front
             action = choose_action(detections, front, stop_distance)
             if controls is not None:
                 if controls.take_start_press():
