@@ -165,6 +165,9 @@ class ShepherdController:
     """
 
     def __init__(self):
+        self.run_start: float | None = None      # 1.a chamada (depois de carregar em S)
+        self.first_capture: float | None = None  # 1.a captura da ovelha que esta a ser levada
+        self.deliveries = 0
         self.reset()
 
     def reset(self):
@@ -202,6 +205,15 @@ class ShepherdController:
 
     def _enter(self, state, now):
         print(f"[{now:8.1f}] pastor: {self.state} -> {state}", flush=True)
+        if state == "escorting" and self.state == "hunting" and self.first_capture is None:
+            self.first_capture = now
+        if state == "dropping":
+            self.deliveries += 1
+            since_capture = now - (self.first_capture if self.first_capture is not None else now)
+            since_start = now - (self.run_start if self.run_start is not None else now)
+            print(f"*** ENTREGA #{self.deliveries}: {since_capture:.1f} s desde a 1.a captura | "
+                  f"{since_start:.1f} s desde o inicio ***", flush=True)
+            self.first_capture = None
         self.state = state
         self.state_since = now
 
@@ -213,6 +225,8 @@ class ShepherdController:
 
     def step(self, detections, front, stop_distance=None) -> Action:
         now = time.monotonic()
+        if self.run_start is None:
+            self.run_start = now
         captured = detections.captured_sheep
 
         # --- Fases temporizadas -------------------------------------------------
