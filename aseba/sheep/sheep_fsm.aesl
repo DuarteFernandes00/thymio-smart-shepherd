@@ -1,14 +1,16 @@
 # ==============================================================================
-# THYMIO II - MAQUINA DE ESTADOS DA OVELHA (v8)
+# THYMIO II - MAQUINA DE ESTADOS DA OVELHA (v9)
 # Estado 0 = PERDIDA (Azul ou Verde) | 1 = SEGUIR (Roxo) | 2 = CURRAL (anel laranja)
 # IR: rx == 1 -> Capturada | rx == 1 ou 3 -> Pastor ainda perto | rx == 2 -> Entregue
 # v6: LEDs que confundem a camara desligados (sensores + temperatura), passeio mais
 #     lento e com mais curvas, segue o pastor tambem quando ele esta mais longe
 #     (vira para o lado de onde chega o sinal IR).
 # v7: sem "sprint" depois da captura. Se so ouve o IR mas nao ve o pastor de perto,
-#     anda devagar (FAR_SPEED) na direcao do sinal; velocidade maxima a seguir = FOLLOW_MAX.
+#     nao corre na direcao errada; velocidade maxima a seguir = FOLLOW_MAX.
 # v8: quando o pastor roda (fica de lado), a ovelha ESPERA quieta em vez de rodar a
 #     procura e desistir; mais tempo de tolerancia; menos "danca" quando esta perto.
+# v9: capturada, so ANDA quando ve o pastor de perto (reflexos). Se so o ouve (o IR chega
+#     longe e faz eco nas paredes), fica no sitio e apenas roda para o lado do sinal.
 # ==============================================================================
 
 var SHEEP_CLASS = 0           # 0 = Ovelha Azul | 1 = Ovelha Verde
@@ -31,9 +33,9 @@ var DETECT_MIN = 120          # Soma minima dos reflexos frontais para "pastor p
 var TIMEOUT_TICKS = 60        # 60 ciclos a 10Hz = 6 segundos sem ouvir o Pastor
 var IR_FRESH_TICKS = 30       # ~3s desde o ultimo sinal IR (tx=1 ou tx=3)
 var WALK_SPEED = 60           # Velocidade do passeio (estado 0)
-var NEAR_MIN = 1000           # Reflexo frontal acima disto = pastor mesmo a frente (perto)
+var NEAR_MIN = 700           # Reflexo frontal acima disto = pastor mesmo a frente (perto)
 var FOLLOW_MAX = 150          # Velocidade maxima a seguir o pastor
-var FAR_SPEED = 100           # Velocidade quando so ouve o IR (pastor mais longe)
+var TURN_TO_IR = 50           # Rotacao no sitio para o lado de onde vem o sinal IR
 
 state = 0
 if SHEEP_CLASS == 1 then
@@ -139,13 +141,13 @@ onevent prox
                 if speed > FOLLOW_MAX then speed = FOLLOW_MAX end
                 if speed < 40 then speed = 40 end
             elseif front_ir > 0 then
-                # Ouve-o a frente mas mais longe: anda para o lado de onde vem o sinal
-                speed = FAR_SPEED
+                # So o ouve (ainda nao o ve): NAO anda, roda no sitio para o lado do sinal
+                speed = 0
                 steer = 0
                 if prox.comm.rx._intensities[0] + prox.comm.rx._intensities[1] > prox.comm.rx._intensities[3] + prox.comm.rx._intensities[4] then
-                    steer = -50
+                    steer = -TURN_TO_IR
                 elseif prox.comm.rx._intensities[3] + prox.comm.rx._intensities[4] > prox.comm.rx._intensities[0] + prox.comm.rx._intensities[1] then
-                    steer = 50
+                    steer = TURN_TO_IR
                 end
             elseif back_ir > 0 then
                 # Pastor atras: roda devagar para ele
