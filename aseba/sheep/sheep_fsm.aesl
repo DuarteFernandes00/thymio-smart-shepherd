@@ -1,5 +1,5 @@
 # ==============================================================================
-# THYMIO II - MAQUINA DE ESTADOS DA OVELHA (v9)
+# THYMIO II - MAQUINA DE ESTADOS DA OVELHA (v10)
 # Estado 0 = PERDIDA (Azul ou Verde) | 1 = SEGUIR (Roxo) | 2 = CURRAL (anel laranja)
 # IR: rx == 1 -> Capturada | rx == 1 ou 3 -> Pastor ainda perto | rx == 2 -> Entregue
 # v6: LEDs que confundem a camara desligados (sensores + temperatura), passeio mais
@@ -11,6 +11,8 @@
 #     procura e desistir; mais tempo de tolerancia; menos "danca" quando esta perto.
 # v9: capturada, so ANDA quando ve o pastor de perto (reflexos). Se so o ouve (o IR chega
 #     longe e faz eco nas paredes), fica no sitio e apenas roda para o lado do sinal.
+# v10: roda o dobro mais depressa para o pastor (ele ja nao fica tanto tempo a espera)
+#      e "ve" o pastor um pouco mais longe (NEAR_MIN 700).
 # ==============================================================================
 
 var SHEEP_CLASS = 0           # 0 = Ovelha Azul | 1 = Ovelha Verde
@@ -35,7 +37,7 @@ var IR_FRESH_TICKS = 30       # ~3s desde o ultimo sinal IR (tx=1 ou tx=3)
 var WALK_SPEED = 60           # Velocidade do passeio (estado 0)
 var NEAR_MIN = 700           # Reflexo frontal acima disto = pastor mesmo a frente (perto)
 var FOLLOW_MAX = 150          # Velocidade maxima a seguir o pastor
-var TURN_TO_IR = 50           # Rotacao no sitio para o lado de onde vem o sinal IR
+var TURN_TO_IR = 100           # Rotacao no sitio para o lado de onde vem o sinal IR
 
 state = 0
 if SHEEP_CLASS == 1 then
@@ -153,9 +155,9 @@ onevent prox
                 # Pastor atras: roda devagar para ele
                 speed = 0
                 if prox.comm.rx._intensities[5] > prox.comm.rx._intensities[6] then
-                    steer = -60
+                    steer = -TURN_TO_IR
                 else
-                    steer = 60
+                    steer = TURN_TO_IR
                 end
             else
                 # Ouviu-o ha pouco mas agora nao o ve (ex.: pastor a rodar, de lado): ESPERA quieta

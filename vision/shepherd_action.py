@@ -31,6 +31,7 @@ STOP = (0, 0)
 SHEPHERD_MARKER_CM = 5.6
 # ---------------------------------------------------------------------------
 CAPTURE_RANGE_CM = 25      # Abaixo disto aproxima-se devagar (CREEP_SPEED)
+CAPTURE_IR_CM = 35        # A cacar, so emite IR=1 com a ovelha alvo a menos disto (evita capturas de muito longe)
 CONTACT_CM = 20            # Abaixo disto para (quase a tocar)
 NEAR_CAPTURE_CM = 28       # Roxo a menos disto do pastor conta como "ovelha capturada perto"
 RETURN_CM = 30             # Escolta: ovelha mais longe do que isto -> pastor VOLTA atras dela (IR=1)
@@ -62,6 +63,9 @@ BEACON_CORRAL = 2
 BEACON_ESCORT = 3
 
 DROP_DURATION = 2.5        # Segundos parado a emitir tx = 2
+DROP_MAX = 7.0             # Se a ovelha continuar roxa, roda no sitio a emitir 2 ate este limite
+DROP_SWEEP_SPEED = 70      # Rotacao lenta para "varrer" o IR=2 sobre a ovelha
+JOIN_WAIT = 1.5            # Depois de chegar a ovelha, espera parado para ela se virar para ele
 LEAVE_DURATION = 1.5       # Segundos a andar para a FRENTE depois de largar
 PASS_TIMEOUT = 8.0         # Maximo a atravessar o curral (sai antes se a ovelha ficar para tras)
 ESCORT_LOST_TIMEOUT = 3.0  # Segundos sem ver roxo ate desistir da escolta
@@ -177,6 +181,8 @@ class ShepherdController:
         self.track: list[tuple[float, float, float]] = []   # (t, x, y) da ovelha alvo
         self.in_range_since: float | None = None
         self.orbiting = False
+        self.join_until = 0.0
+        self.drop_purple_seen = 0.0
 
     def _sheep_heading(self, target, now, ppc):
         """Direcao de movimento da ovelha alvo (vetor unitario) a partir do ultimo ~1.5 s, ou None."""
@@ -211,8 +217,18 @@ class ShepherdController:
 
         # --- Fases temporizadas -------------------------------------------------
         if self.state == "dropping":
-            if now - self.state_since < DROP_DURATION:
+            corral = self._corral(detections)
+            if corral is not None and any(
+                dist(c.center, corral.center) <= 1.5 * self.corral_zone for c in captured
+            ):
+                self.drop_purple_seen = now
+            elapsed = now - self.state_since
+            if elapsed < DROP_DURATION:
                 return Action(STOP, f"Dropping {self.carrying_class} [IR=2]", beacon=BEACON_CORRAL)
+            if now - self.drop_purple_seen < 0.5 and elapsed < DROP_MAX:
+                # Continua roxa: nao recebeu o 2 (pastor de lado?). Roda devagar a emitir 2.
+                return Action((DROP_SWEEP_SPEED, -DROP_SWEEP_SPEED),
+                              f"Dropping {self.carrying_class} | sweeping IR=2", beacon=BEACON_CORRAL)
             self._enter("leaving", now)
 
         if self.state == "leaving":
@@ -295,8 +311,12 @@ class ShepherdController:
                 gap = dist(sheep.center, shepherd.center)
                 if gap > RETURN_CM * ppc:
                     self.returning = True
-                elif gap < RESUME_CM * ppc:
+                elif gap < RESUME_CM * ppc and self.returning:
                     self.returning = False
+                    self.join_until = now + JOIN_WAIT
+                if not self.returning and now < self.join_until:
+                    return Action(STOP, f"Escort {self.carrying_class} | letting sheep face me [IR=3]",
+                                  sheep, beacon=BEACON_ESCORT)
                 if self.returning:
                     # Longe demais para ela o ver: vai ter com ela devagar com IR=1
                     return _steer_toward(shepherd, front, sheep,
@@ -306,6 +326,7 @@ class ShepherdController:
             inside_zone = max(SHEEP_INSIDE_CM * ppc, 0.75 * max(corral.box[2:]))
             if sheep is not None and dist(sheep.center, corral.center) <= inside_zone:
                 # A ovelha ja esta no curral: larga logo (atravessar so faria o pastor bater nela)
+                self.corral_zone = inside_zone
                 self._enter("dropping", now)
                 return Action(STOP, f"Dropping {self.carrying_class} (already inside) [IR=2]",
                               corral, beacon=BEACON_CORRAL)
@@ -345,6 +366,8 @@ class ShepherdController:
         distance = dist(shepherd.center, target.center)
         capture_range = stop_distance if stop_distance is not None else CAPTURE_RANGE_CM * ppc
         heading = self._sheep_heading(target, now, ppc)
+        far_beacon = BEACON_CAPTURE if captured or distance <= CAPTURE_IR_CM * ppc else BEACON_OFF
+        ir = "1" if far_beacon == BEACON_CAPTURE else "0"
 
         # Ficou encostado sem capturar (provavelmente de lado, onde ela nao tem sensores): da a volta
         if distance <= CONTACT_CM * ppc:
@@ -381,7 +404,7 @@ class ShepherdController:
         if distance <= capture_range:
             return _steer_toward(shepherd, front, aim, f"Approach{how} {target_class} [IR=1]",
                                  BEACON_CAPTURE, CREEP_SPEED)
-        return _steer_toward(shepherd, front, aim, f"Hunt{how} {target_class} [IR=1]", BEACON_CAPTURE)
+        return _steer_toward(shepherd, front, aim, f"Hunt{how} {target_class} [IR={ir}]", far_beacon)
 
 
 def select_robot(client, robot_id, endpoint):
