@@ -363,7 +363,7 @@ def run_camera(stop_distance, controls=None):
             clicked["frame"] = frame.copy()  # copia sem desenhos, para o clique de HSV
             # Escreve no terminal sempre que o "o que o pastor esta a fazer" muda
             parts = action.label.split(" | ")
-            if len(parts) > 1 and parts[-1].startswith(("Forward", "Turn")):
+            if len(parts) > 1 and parts[-1].startswith(("Forward", "Turn", "Arc")):
                 parts = parts[:-1]  # ignora so o "como" (Forward/Turn); mostra o "o que" completo
             status = " | ".join(parts)
             if status != previous_status:
