@@ -35,17 +35,15 @@ ACK_DELIVERED = 20         # entregue no curral
 ACK_LOST = 40              # desistiu: voltou a ser perdida
 ACK_FRESH = 1.5            # captura confirmada se ouviu 10/30 ha menos disto (s)
 SEE_WAIT_MAX = 10.0        # escolta: espera ate isto que a ovelha diga "vejo-te" antes de arrancar
-BACKUP_TO_CM = 16          # A espera do "vejo-te": se ela esta atras e mais longe que isto, recua ate ela
-BACKUP_SPEED = 50
 # v15: antes de levar a ovelha, o pastor poe-se do lado do CURRAL dela (entre ela e o curral).
 #      Assim, ao rodar 180 graus, fica virado para o curral com ela mesmo atras -> nao ha
 #      rodagens grandes com ela a reboque (era isso que a deixava de lado).
 STAGE_ON_CORRAL_SIDE = True  # False = nao da a volta a ovelha (chega-se a ela pelo lado onde esta)
-STAGE_ANGLE = 25           # "do lado do curral": dentro deste cone (visto da ovelha, em graus)
+STAGE_ANGLE = 20           # "do lado do curral": dentro deste cone (visto da ovelha, em graus)
 STAGE_RADIUS_CM = 22       # contorna a ovelha a esta distancia (centro a centro)
 STAGE_STEP_DEG = 50        # quanto avanca a volta de cada vez
 STAGE_SPEED = 130
-ALIGN_AWAY_ANGLE = 20      # depois de chegar a ela: roda ate ela ficar mesmo atras (+-20 graus)
+ALIGN_AWAY_ANGLE = 15      # depois de chegar a ela: roda ate ela ficar mesmo atras (+-20 graus)
 # v16: combinacao com a ovelha (v15). IR=1 -> "fica parada". IR=3 -> "procura-me e segue-me".
 #      O pastor emite 1 enquanto se posiciona e lhe vira a traseira; so depois passa a 3 e
 #      NUNCA arranca sem ouvir um "vejo-te" (30) novo. Se ela nao responder, repete o processo.
@@ -80,7 +78,8 @@ TURN_SPEED = 95
 ESCORT_TURN_SPEED = 110    # Roda depressa q.b. para a ovelha nao ficar muito tempo sem o ver de lado
 LEAVE_SPEED = 160
 PIVOT_ANGLE = 50           # Graus: acima disto roda no sitio; abaixo, curva enquanto anda
-ESCORT_PIVOT_ANGLE = 35    # Na escolta: so roda no sitio acima disto; ajustes menores sao curvas a andar
+ESCORT_PIVOT_ANGLE = 50    # Na escolta: so roda no sitio acima disto; ajustes menores sao curvas a andar
+                           # (era 35: depois de se alinhar ainda rodava no sitio e baralhava a ovelha)
 STEER_GAIN = 2.0           # Diferenca entre rodas por grau de erro
 PASS_ALIGN_ANGLE = 40      # So atravessa o curral se estiver virado para ele (graus)
 ORBIT_AFTER = 2.0          # Segundos "In range" sem captura -> dá a volta a ovelha
@@ -228,7 +227,6 @@ class ShepherdController:
         self.settle_until = 0.0
         self.last_ack_time = 0.0
         self.see_wait_start: float | None = None
-        self._ctx = (None, None, None, 1.0)   # (ovelha, pastor, frente, px/cm) para o _escort_move
         self.pivot_started = -1e9
         self.staged = False
         self.align_pending = False
@@ -281,14 +279,7 @@ class ShepherdController:
         if self.see_wait_start is None:
             self.see_wait_start = now
         if now - self.see_wait_start < SEE_WAIT_MAX:
-            sheep, shepherd, front, ppc = self._ctx
-            if sheep is not None and shepherd is not None:
-                behind = abs(bearing(shepherd, front, sheep.center) or 0) >= 135
-                if behind and dist(sheep.center, shepherd.center) > BACKUP_TO_CM * ppc:
-                    # Ela esta atras mas longe demais para o ver: recua devagar ate ela (de traseira)
-                    return Action((-BACKUP_SPEED, -BACKUP_SPEED),
-                                  f"Escort {self.carrying_class} | backing up to sheep [IR=3]",
-                                  sheep, beacon=BEACON_ESCORT)
+            # Parado de costas: e ELA que roda e se chega a ele (v16). Recuar tapava-lhe a rotacao.
             return Action(STOP, f"Escort {self.carrying_class} | waiting: sheep must see me [IR=3]",
                           action.target, beacon=BEACON_ESCORT)
         # Ela nao respondeu: NAO arranca sem ela. Repete: manda-a parar (1), alinha, e volta a pedir (3)
@@ -477,7 +468,6 @@ class ShepherdController:
                               beacon=BEACON_ESCORT)
 
             sheep = min(captured, key=lambda c: dist(c.center, shepherd.center), default=None)
-            self._ctx = (sheep, shepherd, front, ppc)
             if sheep is None and now - self.last_captured_time > 0.5:
                 # Nao ve a ovelha: nao vai para o curral as cegas, espera (continua a emitir)
                 return Action(STOP, f"Escort {self.carrying_class} | can't see sheep [IR=3]",
