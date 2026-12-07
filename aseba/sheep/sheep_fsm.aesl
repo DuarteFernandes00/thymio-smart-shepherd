@@ -1,7 +1,25 @@
 # ==============================================================================
-# THYMIO II - MAQUINA DE ESTADOS DA OVELHA (v10)
-# Estado 0 = PERDIDA (Azul ou Verde) | 1 = SEGUIR (Roxo) | 2 = CURRAL (anel laranja)
-# IR: rx == 1 -> Capturada | rx == 1 ou 3 -> Pastor ainda perto | rx == 2 -> Entregue
+# THYMIO II - MAQUINA DE ESTADOS DA OVELHA (v15)
+# Estado 0 = PERDIDA | 1 = SEGUIR O PASTOR | 2 = NO CURRAL (topo apagado, anel aceso)
+# Recebe: 1 -> capturada / FICA PARADA | 3 -> procura o pastor e segue-o | 12 (3x seguidas) -> entregue
+# Envia (so durante ~1-4 s quando algo muda; no resto do tempo fica calada, tx = 0):
+#   10 + classe capturada mas ainda NAO ve o pastor | 30 + classe capturada e JA o ve
+#   20 + classe entregue | 40 + classe desistiu (voltou a perdida)
+# v11: CAPTURE_COLOR = 0 -> capturada MANTEM a cor (modo IR, sugestao do professor)
+#      CAPTURE_COLOR = 1 -> capturada fica roxa (modo antigo, plano B)
+#      Apita ao ser capturada e ao ser entregue. So segue sinais IR vindos do PASTOR
+#      (ignora as mensagens das outras ovelhas).
+# v12: entrega passa a ser o codigo 12 e tem de chegar 3 vezes seguidas (antes era 2: um "3"
+#      mal recebido virava "2" e a ovelha era entregue fora do curral). Os botoes ja nao
+#      repetem o apito quando ficam carregados.
+# v13: a ovelha so transmite em rajadas curtas (antes estava sempre a transmitir e podia
+#      estar a atrapalhar o sinal do pastor). Diz ao pastor quando passa a ve-lo (30) e
+#      quando o deixa de ver (10): o pastor so arranca para o curral depois do "vejo-te".
+# v14: enquanto o ve, repete o "vejo-te" de 2 em 2 s (rajada de 0.5 s). Assim o pastor,
+#      depois de rodar, sabe que ela lhe ve a TRASEIRA (e nao a frente de antes).
+# v15: combinacao com o pastor. Capturada, fica PARADA enquanto ouve 1 (o pastor esta a
+#      posicionar-se e a virar-lhe a traseira) e lembra-lhe de 2 em 2 s que esta capturada (10).
+#      So quando ouve 3 e que roda a procura dele, diz "vejo-te" (30) e o segue.
 # v6: LEDs que confundem a camara desligados (sensores + temperatura), passeio mais
 #     lento e com mais curvas, segue o pastor tambem quando ele esta mais longe
 #     (vira para o lado de onde chega o sinal IR).
@@ -16,6 +34,15 @@
 # ==============================================================================
 
 var SHEEP_CLASS = 0           # 0 = Ovelha Azul | 1 = Ovelha Verde
+var CAPTURE_COLOR = 0         # 0 = mantem a cor (CAPTURE_MODE "ir") | 1 = fica roxa ("color")
+var sh_int[7]                 # intensidades do ultimo sinal do PASTOR (1/3/12), por sensor
+var deliver_hits = 0          # quantos "12" seguidos ja recebeu
+var tx_ticks = 0              # quanto tempo (x 0.1 s) falta ate voltar a ficar calada
+var seeing = 0                # 1 = ve o pastor mesmo a frente (reflexos)
+var see_ticks = 0
+var unsee_ticks = 0
+var refresh_ticks = 0
+var follow_ok = 0             # 0 = fica parada (pastor emite 1) | 1 = procura-o e segue-o (emite 3)
 var state = 0
 var rand_val = 0
 var turn = 0
@@ -51,7 +78,60 @@ call leds.prox.h(0, 0, 0, 0, 0, 0, 0, 0)
 call leds.prox.v(0, 0)
 call leds.temperature(0, 0)
 call prox.comm.enable(1)
+prox.comm.tx = 0
 timer.period[0] = 1500
+
+sub show_class_color
+    if SHEEP_CLASS == 1 then
+        call leds.top(0, 26, 0)
+    else
+        call leds.top(0, 0, 32)
+    end
+
+sub become_captured
+    state = 1
+    lost_ticks = 0
+    ir_ticks = 0
+    deliver_hits = 0
+    seeing = 0
+    see_ticks = 0
+    unsee_ticks = 0
+    follow_ok = 0
+    refresh_ticks = 0
+    motor.left.target = 0
+    motor.right.target = 0
+    prox.comm.tx = 10 + SHEEP_CLASS
+    tx_ticks = 15
+    if CAPTURE_COLOR == 1 then
+        call leds.top(28, 0, 32)
+    else
+        callsub show_class_color
+    end
+    call sound.freq(880, 8)
+
+sub become_lost
+    if state == 1 then
+        prox.comm.tx = 40 + SHEEP_CLASS
+        tx_ticks = 15
+    else
+        prox.comm.tx = 0
+        tx_ticks = 0
+    end
+    state = 0
+    lost_ticks = 0
+    ir_ticks = 0
+    call leds.circle(0, 0, 0, 0, 0, 0, 0, 0)
+    callsub show_class_color
+
+sub become_delivered
+    state = 2
+    prox.comm.tx = 20 + SHEEP_CLASS
+    tx_ticks = 40
+    motor.left.target = 0
+    motor.right.target = 0
+    call leds.top(0, 0, 0)
+    call leds.circle(6, 0, 6, 0, 6, 0, 6, 0)
+    call sound.freq(1320, 15)
 
 onevent timer0
     if state == 0 then
@@ -60,44 +140,61 @@ onevent timer0
     end
 
 onevent buttons
-    if button.center == 1 and state != 2 then
-        state = 1
-        lost_ticks = 0
-        ir_ticks = 0
-        call leds.top(28, 0, 32)
+    # So muda se ainda nao estiver nesse estado (o evento repete-se enquanto o botao esta carregado)
+    if button.center == 1 and state == 0 then
+        callsub become_captured
     end
-    if button.forward == 1 then
-        state = 0
-        lost_ticks = 0
-        ir_ticks = 0
-        call leds.circle(0, 0, 0, 0, 0, 0, 0, 0)
-        if SHEEP_CLASS == 1 then
-            call leds.top(0, 26, 0)
-        else
-            call leds.top(0, 0, 32)
-        end
+    if button.forward == 1 and state != 0 then
+        callsub become_lost
     end
 
 onevent prox.comm
+    # So as mensagens do pastor (1, 3, 12) contam; as das outras ovelhas (0, 10+, 20+) ignoram-se
+    if prox.comm.rx == 1 or prox.comm.rx == 3 or prox.comm.rx == 12 then
+        sh_int[0] = prox.comm.rx._intensities[0]
+        sh_int[1] = prox.comm.rx._intensities[1]
+        sh_int[2] = prox.comm.rx._intensities[2]
+        sh_int[3] = prox.comm.rx._intensities[3]
+        sh_int[4] = prox.comm.rx._intensities[4]
+        sh_int[5] = prox.comm.rx._intensities[5]
+        sh_int[6] = prox.comm.rx._intensities[6]
+    end
     if state == 0 and prox.comm.rx == 1 then
-        state = 1
-        lost_ticks = 0
+        callsub become_captured
+    elseif state == 1 and prox.comm.rx == 1 then
         ir_ticks = 0
-        call leds.top(28, 0, 32)
-    elseif state == 1 and (prox.comm.rx == 1 or prox.comm.rx == 3) then
+        deliver_hits = 0
+        if follow_ok == 1 then
+            # O pastor vai reposicionar-se: fica parada e esquece o que via
+            follow_ok = 0
+            seeing = 0
+            see_ticks = 0
+            unsee_ticks = 0
+            refresh_ticks = 0
+        end
+    elseif state == 1 and prox.comm.rx == 3 then
         ir_ticks = 0
-    elseif state == 1 and prox.comm.rx == 2 then
-        state = 2
-        motor.left.target = 0
-        motor.right.target = 0
-        call leds.top(0, 0, 0)
-        call leds.circle(6, 0, 6, 0, 6, 0, 6, 0)
+        deliver_hits = 0
+        follow_ok = 1
+    elseif state == 1 and prox.comm.rx == 12 then
+        ir_ticks = 0
+        deliver_hits = deliver_hits + 1
+        if deliver_hits >= 3 then
+            callsub become_delivered
+        end
     end
 
 onevent prox
     # Tempo desde o ultimo IR do pastor (prox.comm poe a 0 quando chega tx=1 ou 3)
     if ir_ticks < 100 then
         ir_ticks = ir_ticks + 1
+    end
+    # Rajadas: depois de dizer algo ao pastor, volta a ficar calada
+    if tx_ticks > 0 then
+        tx_ticks = tx_ticks - 1
+        if tx_ticks == 0 then
+            prox.comm.tx = 0
+        end
     end
 
     if state == 0 then
@@ -113,10 +210,10 @@ onevent prox
         end
 
     elseif state == 1 then
-        # Sinal do pastor recebido por QUALQUER dos 5 sensores da frente
-        front_ir = prox.comm.rx._intensities[0] + prox.comm.rx._intensities[1] + prox.comm.rx._intensities[2] + prox.comm.rx._intensities[3] + prox.comm.rx._intensities[4]
+        # Sinal do PASTOR recebido por qualquer dos 5 sensores da frente
+        front_ir = sh_int[0] + sh_int[1] + sh_int[2] + sh_int[3] + sh_int[4]
 
-        back_ir = prox.comm.rx._intensities[5] + prox.comm.rx._intensities[6]
+        back_ir = sh_int[5] + sh_int[6]
         near = prox.horizontal[0]
         if prox.horizontal[1] > near then near = prox.horizontal[1] end
         if prox.horizontal[2] > near then near = prox.horizontal[2] end
@@ -126,6 +223,43 @@ onevent prox
         if ir_ticks <= IR_FRESH_TICKS then
             # O pastor emitiu ha pouco: continua capturada (nao conta para desistir)
             lost_ticks = 0
+          if follow_ok == 0 then
+            # Pastor a posicionar-se (emite 1): PARADA. De 2 em 2 s lembra-lhe que esta capturada.
+            motor.left.target = 0
+            motor.right.target = 0
+            refresh_ticks = refresh_ticks + 1
+            if refresh_ticks >= 20 and tx_ticks == 0 then
+                refresh_ticks = 0
+                prox.comm.tx = 10 + SHEEP_CLASS
+                tx_ticks = 5
+            end
+          else
+
+            # Diz ao pastor se o ve (30) ou deixou de ver (10) - ele so arranca depois do 30
+            if near > NEAR_MIN then
+                if see_ticks < 100 then see_ticks = see_ticks + 1 end
+                unsee_ticks = 0
+            else
+                if unsee_ticks < 100 then unsee_ticks = unsee_ticks + 1 end
+                see_ticks = 0
+            end
+            if seeing == 0 and see_ticks >= 5 then
+                seeing = 1
+                refresh_ticks = 0
+                prox.comm.tx = 30 + SHEEP_CLASS
+                tx_ticks = 10
+            elseif seeing == 1 and see_ticks > 0 then
+                refresh_ticks = refresh_ticks + 1
+                if refresh_ticks >= 20 and tx_ticks == 0 then
+                    refresh_ticks = 0
+                    prox.comm.tx = 30 + SHEEP_CLASS
+                    tx_ticks = 5
+                end
+            elseif seeing == 1 and unsee_ticks >= 15 then
+                seeing = 0
+                prox.comm.tx = 10 + SHEEP_CLASS
+                tx_ticks = 10
+            end
 
             # Direcao pelos reflexos, com zona morta e limite (evita a "danca")
             diff = (prox.horizontal[3] + prox.horizontal[4]) - (prox.horizontal[0] + prox.horizontal[1])
@@ -146,15 +280,15 @@ onevent prox
                 # So o ouve (ainda nao o ve): NAO anda, roda no sitio para o lado do sinal
                 speed = 0
                 steer = 0
-                if prox.comm.rx._intensities[0] + prox.comm.rx._intensities[1] > prox.comm.rx._intensities[3] + prox.comm.rx._intensities[4] then
+                if sh_int[0] + sh_int[1] > sh_int[3] + sh_int[4] then
                     steer = -TURN_TO_IR
-                elseif prox.comm.rx._intensities[3] + prox.comm.rx._intensities[4] > prox.comm.rx._intensities[0] + prox.comm.rx._intensities[1] then
+                elseif sh_int[3] + sh_int[4] > sh_int[0] + sh_int[1] then
                     steer = TURN_TO_IR
                 end
             elseif back_ir > 0 then
                 # Pastor atras: roda devagar para ele
                 speed = 0
-                if prox.comm.rx._intensities[5] > prox.comm.rx._intensities[6] then
+                if sh_int[5] > sh_int[6] then
                     steer = -TURN_TO_IR
                 else
                     steer = TURN_TO_IR
@@ -166,22 +300,15 @@ onevent prox
             end
             motor.left.target = speed + steer
             motor.right.target = speed - steer
+          end
 
         else
             lost_ticks = lost_ticks + 1
             if lost_ticks >= TIMEOUT_TICKS then
-                state = 0
-                lost_ticks = 0
-                ir_ticks = 0
-                call leds.circle(0, 0, 0, 0, 0, 0, 0, 0)
-                if SHEEP_CLASS == 1 then
-                    call leds.top(0, 26, 0)
-                else
-                    call leds.top(0, 0, 32)
-                end
+                callsub become_lost
             else
                 # Roda para o lado de tras de onde vem o pastor (reflexo ou sinal IR)
-                if prox.horizontal[5] + prox.comm.rx._intensities[5] > prox.horizontal[6] + prox.comm.rx._intensities[6] then
+                if prox.horizontal[5] + sh_int[5] > prox.horizontal[6] + sh_int[6] then
                     motor.left.target = -100
                     motor.right.target = 100
                 else

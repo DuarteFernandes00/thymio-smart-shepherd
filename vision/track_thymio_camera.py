@@ -3,6 +3,7 @@
 Run with: python vision/track_thymio_camera.py
 Use --preview to view detections and commands without connecting.
 Keys: S = start/pause | R = reset shepherd state | M = color masks | Q / Esc = quit.
+Calibrar cores no local: carrega B (azul), G (verde) ou P (roxo) e depois clica na ovelha.
 Click on the video to print the HSV of that spot (to tune the color ranges).
 """
 
@@ -23,6 +24,7 @@ from shepherd_action import (
     TDM_PORT,
     Action,
     ShepherdController,
+    CAPTURE_MODE,
     connect_robot,
     px_per_cm,
 )
@@ -176,6 +178,8 @@ class ThymioDetector:
             distance_ratio=1.5,
         )
         purple_targets = [t for t in purple_targets if t.area >= MIN_PURPLE_AREA]
+        if CAPTURE_MODE == "ir":
+            purple_targets = []  # modo IR: a ovelha nao fica roxa, o roxo nao interessa
 
         blue_targets, purple_targets = keep_dominant_color(blue_targets, purple_targets)
 
@@ -186,6 +190,8 @@ class ThymioDetector:
         )
         green_targets = [g for g in green_targets if g.area >= MIN_GREEN_AREA * scale ** 2]
         green_targets, purple_targets = keep_dominant_color(green_targets, purple_targets)
+        # O centro muito brilhante da ovelha verde parece azul-claro: no mesmo sitio fica a maior
+        blue_targets, green_targets = keep_dominant_color(blue_targets, green_targets)
 
         found_shepherd, found_blue_corral, found_green_corral = self.markers.find_all(frame)
         shepherd, front = (
@@ -299,13 +305,34 @@ def draw_frame(frame, detections, front, action, driving):
         cv2.putText(frame, line, (12, y), cv2.FONT_HERSHEY_SIMPLEX, 0.58, (255, 255, 255), 2)
 
 
+def calibrated_range(h, s, v, hue_margin=12):
+    """Intervalo HSV a volta de uma cor medida no local (para usar com luz diferente)."""
+    low = (max(0, int(h) - hue_margin), max(25, int(s * 0.5)), max(70, int(v * 0.55)))
+    high = (min(179, int(h) + hue_margin), 255, 255)
+    return low, high
+
+
 def print_hsv_at_click(event, x, y, flags, param):
-    """Clique no video: imprime o HSV mediano a volta do ponto (para afinar as cores)."""
+    """Clique no video: imprime o HSV mediano a volta do ponto (para afinar as cores).
+    Se antes carregaste em B / G / P, usa esse ponto para recalibrar essa cor."""
+    global BLUE, GREEN, PURPLE
     frame = param.get("frame")
     if event != cv2.EVENT_LBUTTONDOWN or frame is None:
         return
-    patch = frame[max(0, y - 3):y + 4, max(0, x - 3):x + 4]
+    patch = frame[max(0, y - 4):y + 5, max(0, x - 4):x + 5]
     h, s, v = np.median(cv2.cvtColor(patch, cv2.COLOR_BGR2HSV).reshape(-1, 3), axis=0)
+    target = param.pop("calibrate", None)
+    if target is not None:
+        new = calibrated_range(h, s, v)
+        if target == "blue":
+            BLUE = new
+        elif target == "green":
+            GREEN = new
+        else:
+            PURPLE = new
+        print(f"*** {target.upper()} recalibrado: {new}  (H={h:.0f} S={s:.0f} V={v:.0f})", flush=True)
+        print(f"    Para ficar para sempre, poe no topo do ficheiro: {target.upper()} = {new}", flush=True)
+        return
     print(
         f"HSV em ({x},{y}): H={h:.0f} S={s:.0f} V={v:.0f}   "
         f"[BLUE H {BLUE[0][0]}-{BLUE[1][0]} | PURPLE H {PURPLE[0][0]}-{PURPLE[1][0]} "
@@ -347,7 +374,7 @@ def run_camera(stop_distance, controls=None):
                 if not started:
                     action = Action(STOP, "Press S to start", beacon=BEACON_OFF)
                 else:
-                    action = controller.step(detections, front, stop_distance)
+                    action = controller.step(detections, front, stop_distance, heard=controls.heard)
                 if action.beacon != previous_beacon:
                     controls.send_beacon(action.beacon)
                     print(f"   ({action.label})", flush=True)
@@ -391,6 +418,11 @@ def run_camera(stop_distance, controls=None):
                     return 0
             except cv2.error:
                 return 0
+            for letter, color in (("b", "blue"), ("g", "green"), ("p", "purple")):
+                if key == ord(letter):
+                    clicked["calibrate"] = color
+                    print(f"Calibrar {color}: clica agora no corpo da ovelha (nao no centro branco).",
+                          flush=True)
             if key == ord("m"):
                 show_masks = not show_masks
                 if not show_masks:
