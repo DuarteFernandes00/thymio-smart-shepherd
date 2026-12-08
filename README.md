@@ -1,6 +1,11 @@
 # Autonomous Multi-Class Robotic Shepherding with Thymio II
-**Course:** Robôs Móveis | **Group:** One.dollar
+**Course:** Robôs Móveis | **Group:** One.dollar  
 **Members:** Duarte Fernandes (55327), Kaisheng Li (60284), Jiayi Li (62244)
+
+**Team contributions:** this was a group effort by all three members. The design, coding,
+debugging and physical testing were done together, often on shared sessions and on
+different computers; the commits appear under one account only because the code was
+pushed from that machine.
 
 A shepherd Thymio, driven by a PC with an overhead phone camera, captures free-roaming
 "sheep" Thymios and escorts each one to the corral of its colour (blue sheep to the blue
