@@ -6,7 +6,7 @@
 debugging and physical testing were done together. The other two members (GitHub: afumaster,
 noobbing002) are collaborators on this repository and worked on their own computers, pulling
 the code or downloading it as a zip; their changes reached the repository through this account,
-which is why most commits appear under one name.
+which is why all the pushes were made from this machine.
 
 A shepherd Thymio, driven by a PC with an overhead phone camera, captures free-roaming
 "sheep" Thymios and escorts each one to the corral of its colour (blue sheep to the blue
