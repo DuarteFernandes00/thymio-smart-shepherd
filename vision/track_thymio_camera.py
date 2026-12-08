@@ -28,7 +28,7 @@ from shepherd_action import (
 from shepherd_marker import ArenaMarkers
 
 if sys.platform == "win32":
-    CAMERA_INDEX = 0  # Camo virtual camera.
+    CAMERA_INDEX = 1  # Camo virtual camera.
     CAMERA_BACKEND = cv2.CAP_DSHOW
 elif sys.platform == "darwin":
     CAMERA_INDEX = 1  # iPhone Continuity Camera.
@@ -37,26 +37,21 @@ else:
     CAMERA_INDEX = CAMERA_URL
     CAMERA_BACKEND = cv2.CAP_ANY
 
-# --- Ovelhas: detetadas pelo CORPO + cor do LED ------------------------------------------------
-# A luz muda tudo: a noite o LED azul destaca-se; de dia a carapaca branca fica azulada (S~60) e o
-# LED nao se distingue; com menos sol o LED fica muito saturado (S 110-230) e ate ciano (H 88-91).
-# Por isso: ovelha = mancha clara OU azul forte OU verde, do tamanho de um Thymio, em que pelo menos
-# MIN_LED_FRACTION tem cor de LED; tira-se antes o pastor e o papel dos currais (pelos ArUco).
-# Verde se tiver bastante verde a serio, senao azul (a classe certa vem do IR da ovelha).
-# OpenCV HSV: H=0..179, S e V=0..255.
-BLUE = ((96, 35, 140), (130, 255, 255))         # cor de LED azul (tambem a carapaca azulada de dia)
-GREEN = ((38, 90, 70), (88, 255, 255))          # cor de LED verde
-WHITE = ((0, 0, 195), (179, 120, 255))          # claro e pouco saturado (o chao de madeira e mais escuro)
-BLUE_BODY = ((85, 80, 170), (130, 255, 255))    # azul forte/ciano (o chao azulado da janela tem S~40)
-GREEN_CLASS = ((38, 90, 70), (80, 255, 255))    # "verde a serio" (para nao confundir com ciano)
+# --- Ovelhas: detecao da mancha luminosa azul/verde (nao depende do corpo branco) -------------
+# Camo / DroidCam podem deixar o corpo do Thymio quase da mesma cor que a mesa branca.
+# A versao anterior juntava mesa e robo numa grande area e rejeitava ambos.
+# HSV OpenCV: H 0..179, S/V 0..255. Ajustar no local com B/G + clique na LUZ colorida.
+BLUE = ((90, 24, 135), (135, 255, 255))
+GREEN = ((35, 40, 95), (87, 255, 255))
+WHITE = ((0, 0, 195), (179, 120, 255))  # apenas mascara de diagnostico
 THYMIO_CM = 11
-SHEPHERD_BODY_CM = 10      # apaga um circulo deste raio a volta do ArUco do pastor
-CORRAL_PAPER_SCALE = 1.9   # apaga o papel do curral: caixa do ArUco aumentada
-SHEEP_MIN_AREA = 0.15      # area aceite, em fracoes de um Thymio visto de cima
-SHEEP_MAX_AREA = 3.5
-MIN_LED_FRACTION = 0.15    # medido: ovelhas 0.41-0.58 (noite e dia); pastor e reflexos de luz 0.00
-GREEN_FRACTION = 0.06      # verde a partir disto (o LED da bateria e menos)
-MARKER_KERNEL = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+SHEPHERD_BODY_CM = 9.0
+CORRAL_MARKER_SCALE = 1.2  # ocultar so o marcador, nao o curral inteiro
+MIN_LED_AREA_RATIO = 0.015  # area minima do LED relativamente a um Thymio
+MAX_LED_AREA_RATIO = 1.65
+GREEN_DOMINANCE = 0.32    # verde deve representar >=32% dos pixeis coloridos da mancha
+RESIZE_MIN = 5
+MARKER_KERNEL = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
 
 RESEND_EVERY = 0.5  # reenvia as rodas mesmo sem mudanca (se um comando se perder, o robo nao fica parado)
 VIDEO_WINDOW = "Thymio Camera control"
@@ -93,47 +88,68 @@ class ThymioDetector:
         self.last_ppc = None   # px/cm da ultima vez que viu o pastor
 
     def detect_white(self, hsv, raw_blue, raw_green, shepherd, corrals, ppc):
-        """Ovelhas = manchas do tamanho de um Thymio com cor de LED (sem o pastor nem o papel dos currais).
-        Devolve (azuis, verdes, mascara do corpo)."""
-        body_color = cv2.bitwise_or(cv2.inRange(hsv, *BLUE_BODY), raw_green)
-        led_mask = cv2.bitwise_or(body_color, raw_blue)
-        green_class = cv2.inRange(hsv, *GREEN_CLASS)
-        body = cv2.bitwise_or(cv2.inRange(hsv, *WHITE), body_color)
-        body = cv2.morphologyEx(body, cv2.MORPH_OPEN, MARKER_KERNEL)
+        """Deteta LEDs azuis/verdes diretamente, inclusive sobre mesas brancas.
+
+        Evita depender da segmentacao do corpo do Thymio: o corpo branco pode
+        desaparecer completamente contra o fundo branco da arena.
+        A deteccao devolve a caixa da mancha luminosa, proxima do centro do robo.
+        """
+        blue_mask = cv2.morphologyEx(raw_blue, cv2.MORPH_OPEN, MARKER_KERNEL)
+        green_mask = cv2.morphologyEx(raw_green, cv2.MORPH_OPEN, MARKER_KERNEL)
+        color_mask = cv2.bitwise_or(blue_mask, green_mask)
+
+        # Unir reflexos separados da mesma luz (por exemplo, LED e halo).
+        robot_px = THYMIO_CM * ppc if ppc else None
+        gap = int(round(0.14 * robot_px)) if robot_px else 9
+        gap = max(5, min(17, gap))
+        gap += (gap + 1) % 2
+        merged = cv2.morphologyEx(
+            color_mask, cv2.MORPH_CLOSE,
+            cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (gap, gap)),
+        )
+
+        # O pastor pode ter reflexos azuis/verdes; nao contaremos a sua carapaca.
         if shepherd is not None and ppc:
-            cv2.circle(body, shepherd.center, round(SHEPHERD_BODY_CM * ppc), 0, cv2.FILLED)
-        for corral in corrals:
-            if corral is not None:
-                cx, cy = corral.center
-                half = round(max(corral.box[2:]) * CORRAL_PAPER_SCALE / 2)
-                cv2.rectangle(body, (cx - half, cy - half), (cx + half, cy + half), 0, cv2.FILLED)
-        k = max(5, round(2 * ppc)) if ppc else 9
-        k += (k + 1) % 2
-        body = cv2.morphologyEx(body, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k)))
-        thymio_area = (THYMIO_CM * ppc) ** 2 if ppc else None
+            cv2.circle(
+                merged, shepherd.center, round(SHEPHERD_BODY_CM * ppc),
+                0, cv2.FILLED,
+            )
+        # O ArUco e preto/branco. Nao apagar a zona fixa do curral: uma ovelha
+        # em cima do papel tem de continuar visivel para confirmar a chegada.
+
+        frame_h, frame_w = merged.shape
+        thymio_area = robot_px * robot_px if robot_px else None
+        min_area = max(25.0, MIN_LED_AREA_RATIO * thymio_area) if thymio_area else 30.0
+        max_area = MAX_LED_AREA_RATIO * thymio_area if thymio_area else frame_h * frame_w * 0.08
         blue, green = [], []
-        contours, _ = cv2.findContours(body, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        contours, _ = cv2.findContours(merged, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         for contour in contours:
             area = cv2.contourArea(contour)
+            if not min_area <= area <= max_area:
+                continue
             x, y, w, h = cv2.boundingRect(contour)
-            if thymio_area is not None:
-                if not SHEEP_MIN_AREA * thymio_area <= area <= SHEEP_MAX_AREA * thymio_area:
-                    continue
-            elif area < 800:
+            if min(w, h) < RESIZE_MIN or max(w, h) > 3.0 * min(w, h):
                 continue
-            if max(w, h) > 2.5 * max(1, min(w, h)):   # tiras compridas (reflexo, borda) nao sao robos
+            # Contornos finos do curral/texto e objetos muito maiores do que o LED.
+            if robot_px and (w > 1.6 * robot_px or h > 1.6 * robot_px):
                 continue
-            inside = np.zeros_like(body)
+            # Evitar contornos cortados junto das bordas do video.
+            if x <= 1 or y <= 1 or x + w >= frame_w - 1 or y + h >= frame_h - 1:
+                continue
+
+            inside = np.zeros_like(merged)
             cv2.drawContours(inside, [contour], -1, 255, cv2.FILLED)
-            green_px = cv2.countNonZero(cv2.bitwise_and(green_class, inside))
-            led = cv2.bitwise_and(led_mask, inside)
-            led_px = cv2.countNonZero(led)
-            if led_px < MIN_LED_FRACTION * area:      # reflexo de luz, papel, pastor sem ArUco...
+            blue_px = cv2.countNonZero(cv2.bitwise_and(blue_mask, inside))
+            green_px = cv2.countNonZero(cv2.bitwise_and(green_mask, inside))
+            total_color = blue_px + green_px
+            if total_color < min_area * 0.6:
                 continue
-            # a caixa e a da parte COLORIDA: se encostar a um reflexo, o centro continua a ser o dela
-            box = cv2.boundingRect(cv2.findNonZero(led))
-            (green if green_px >= GREEN_FRACTION * area else blue).append(Detection(box, led_px))
-        return blue, green, body
+            is_green = green_px / max(1, total_color) >= GREEN_DOMINANCE
+            box = (x, y, w, h)
+            (green if is_green else blue).append(Detection(box, float(total_color)))
+
+        # Mostrar a mascara efetivamente utilizada quando o utilizador carrega M.
+        return blue, green, merged
 
     def detect(self, frame, include_masks=False):
         hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
@@ -158,7 +174,7 @@ class ThymioDetector:
         )
         masks = None
         if include_masks:
-            masks = {"Sheep bodies (accepted area)": body, "Blue LED": raw_blue,
+            masks = {"LED candidates": body, "Blue LED": raw_blue,
                      "Green LED": raw_green, "White": cv2.inRange(hsv, *WHITE)}
         return detections, masks
 
@@ -252,8 +268,14 @@ def print_hsv_at_click(event, x, y, flags, param):
           f"| GREEN H {GREEN[0][0]}-{GREEN[1][0]}]", flush=True)
 
 
-def run_camera(stop_distance, controls=None):
-    cap = cv2.VideoCapture(CAMERA_INDEX, CAMERA_BACKEND)
+def run_camera(stop_distance, controls=None, camera_override=None):
+    # Mantem o comportamento antigo por defeito; permite telemovel/IP via --camera.
+    source = CAMERA_INDEX
+    backend = CAMERA_BACKEND
+    if camera_override is not None:
+        source = int(camera_override) if camera_override.isdecimal() else camera_override
+        backend = (cv2.CAP_DSHOW if sys.platform == "win32" else cv2.CAP_ANY) if isinstance(source, int) else cv2.CAP_ANY
+    cap = cv2.VideoCapture(source, backend)
     cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
     detector = ThymioDetector()
     controller = ShepherdController()
@@ -268,7 +290,7 @@ def run_camera(stop_distance, controls=None):
     previous_status = None
     try:
         if not cap.isOpened():
-            print(f"Cannot open camera {CAMERA_INDEX}. Check config.py and DroidCam.")
+            print(f"Cannot open camera {source}. Check --camera, config.py and phone/Wi-Fi connection.")
             return 1
 
         while True:
@@ -286,12 +308,15 @@ def run_camera(stop_distance, controls=None):
                     action = Action(STOP, "Press S to start", beacon=BEACON_OFF)
                 else:
                     action = controller.step(detections, front, stop_distance, heard=controls.heard)
-                if action.beacon != previous_beacon:
-                    controls.send_beacon(action.beacon)
-                    print(f"   ({action.label})", flush=True)
-                    previous_beacon = action.beacon
                 now_t = time.monotonic()
-                if action.wheels != previous_wheels or now_t - last_wheels_sent > RESEND_EVERY:
+                refresh = now_t - last_wheels_sent > RESEND_EVERY
+                # Renovar tambem o beacon: o watchdog do pastor pode te-lo desligado.
+                if action.beacon != previous_beacon or refresh:
+                    controls.send_beacon(action.beacon)
+                    if action.beacon != previous_beacon:
+                        print(f"   ({action.label})", flush=True)
+                    previous_beacon = action.beacon
+                if action.wheels != previous_wheels or refresh:
                     controls.send_wheels(action.wheels)
                     previous_wheels = action.wheels
                     last_wheels_sent = now_t
@@ -317,11 +342,23 @@ def run_camera(stop_distance, controls=None):
                 return 0
             if key == ord("s"):
                 started = not started
-                if not started and controls is not None and previous_wheels != STOP:
+                if controls is not None:
                     controls.send_wheels(STOP)
+                    controls.send_beacon(BEACON_OFF)
                     previous_wheels = STOP
+                    previous_beacon = BEACON_OFF
+                    controller.reset()
+                    if controls.heard is not None:
+                        controls.heard.clear()
             if key == ord("r"):
                 controller.reset()
+                if controls is not None:
+                    controls.send_wheels(STOP)
+                    controls.send_beacon(BEACON_OFF)
+                    previous_wheels = STOP
+                    previous_beacon = BEACON_OFF
+                    if controls.heard is not None:
+                        controls.heard.clear()
                 print("Shepherd state reset to hunting.", flush=True)
             try:
                 if cv2.getWindowProperty(VIDEO_WINDOW, cv2.WND_PROP_VISIBLE) < 1:
@@ -331,7 +368,7 @@ def run_camera(stop_distance, controls=None):
             for letter, color in (("b", "blue"), ("g", "green")):
                 if key == ord(letter):
                     clicked["calibrate"] = color
-                    print(f"Calibrar {color}: clica agora no corpo da ovelha (nao no centro branco).",
+                    print(f"Calibrar {color}: clica na parte COLORIDA do LED (nao na carapaca branca).",
                           flush=True)
             if key == ord("m"):
                 show_masks = not show_masks
@@ -354,6 +391,7 @@ def main():
     parser.add_argument("--tdm-port", type=int, default=TDM_PORT,
                         help=f"Thymio Suite TCP port (default: {TDM_PORT}).")
     parser.add_argument("--stop-distance", type=float, help="Stopping distance in camera pixels.")
+    parser.add_argument("--camera", help="Camera index (0/1) or phone stream URL. Optional; defaults to config.")
     args = parser.parse_args()
     if not 1 <= args.tdm_port <= 65535:
         parser.error("--tdm-port must be between 1 and 65535")
@@ -362,9 +400,9 @@ def main():
 
     try:
         if args.preview:
-            return run_camera(args.stop_distance)
+            return run_camera(args.stop_distance, camera_override=args.camera)
         with connect_robot(args.robot_id, args.tdm_host, args.tdm_port) as controls:
-            return run_camera(args.stop_distance, controls)
+            return run_camera(args.stop_distance, controls, camera_override=args.camera)
     except KeyboardInterrupt:
         return 130
     except (OSError, RuntimeError, cv2.error) as error:

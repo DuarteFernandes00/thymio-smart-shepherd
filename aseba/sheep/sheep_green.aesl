@@ -1,0 +1,506 @@
+# ==============================================================================
+# THYMIO II - OVELHA (versao final)
+# Estados: 0 = PERDIDA (passeia) | 1 = CAPTURADA | 2 = NO CURRAL (topo apagado, anel aceso)
+#
+# Ouve apenas comandos para a sua classe: 101/103/112.
+# Respostas das outras ovelhas e comandos da outra classe sao ignorados.
+# Significado dos comandos (codigos base):
+#    1  -> capturada / roda no sitio para o enfrentar, SEM avancar
+#    3  -> "READY / segue-me": responde 50+classe e autoriza avancar apos alinhar,
+#          roda no sitio ate o ver (troca de sentido a cada 12 s) e segue-o pelos reflexos
+#    12 -> entregue (tem de chegar 3 vezes seguidas: um 3 mal recebido nao a pode entregar)
+# Responde (so em rajadas curtas, quando algo muda; no resto do tempo tx = 0):
+#    10+classe capturada mas nao o ve (repete de 2 em 2 s enquanto parada)
+#    30+classe ve-o a frente (repete de 2 em 2 s enquanto o ve) - ele so arranca depois disto
+#    20+classe entregue | 40+classe desistiu (sem ouvir o pastor), voltou a passear
+# Botoes: frente = iniciar/reiniciar depois de entregue | centro = parar
+# ==============================================================================
+
+var SHEEP_CLASS = 1           # 0 = Ovelha Azul | 1 = Ovelha Verde
+var CAPTURE_CODE = 101
+var ESCORT_CODE = 103
+var CORRAL_CODE = 112
+var state = 0
+var enabled = 0
+var edge_phase = 0
+var edge_ticks = 0
+var edge_hits = 0
+var edge_dir = 1
+var ground_limit[2]
+var EDGE_PERCENT = 65
+var EDGE_BACK_TICKS = 7
+var EDGE_TURN_TICKS = 36
+var EDGE_TURN_SPEED = 130
+var sh_int[7]                 # intensidades do ultimo sinal do PASTOR (1/3/12), por sensor
+var deliver_hits = 0          # quantos "12" seguidos ja recebeu
+var tx_ticks = 0              # quanto tempo (x 0.1 s) falta ate voltar a ficar calada
+var follow_ok = 0             # 0 = so orientar | 1 = autorizado a seguir (READY)
+var facing = 0
+var ir_best = 2
+var ir_peak = 0
+var face_i = 0
+var FACE_IR_TICKS = 8
+var FACE_NEAR_MIN = 450
+var front_ir = 0
+var rear_ir = 0
+var front_near = 0
+var weak_ticks = 0
+var probe_dir = 1
+var seeing = 0                # 1 = ve o pastor mesmo a frente (reflexos)
+var see_ticks = 0
+var unsee_ticks = 0
+var refresh_ticks = 0
+var search_dir = 1            # sentido da rotacao de procura (1 = direita, -1 = esquerda)
+var search_ticks = 0          # ciclos desde o "procura-me" sem o ver
+var lost_ticks = 0
+var ir_ticks = 0              # ciclos desde o ultimo sinal do pastor
+var rand_val = 0
+var turn = 0
+var speed = 0
+var steer = 0
+var near = 0
+var diff = 0
+
+# Limites (sensores: 0 longe ... ~4500 encostado; ciclos de 0.1 s)
+var OBSTACLE = 2000           # passeio: desvia de obstaculos acima disto
+var WALK_SPEED = 85           # velocidade do passeio
+var NEAR_MIN = 500            # reflexo frontal acima disto = ve o pastor
+var TARGET_DIST = 2600        # distancia ideal ao pastor (~8 cm)
+var FOLLOW_MAX = 170          # velocidade maxima a seguir o pastor
+var SEARCH_TURN = 105          # velocidade da rotacao de procura
+var SEARCH_WAIT = 0           # procura desde a captura
+var SEARCH_FLIP = 120         # 12 s a rodar para um lado -> troca de sentido
+var IR_FRESH_TICKS = 30       # o pastor "esta presente" se emitiu ha menos de 3 s
+var TIMEOUT_TICKS = 120       # a segui-lo: aguarda recuperacao do pastor ate 15 s sem sinal
+var FROZEN_TIMEOUT_TICKS = 300  # parada: espera ate 33 s sem sinal durante posicionamento
+
+state = 0
+motor.left.target = 0
+motor.right.target = 0
+call leds.top(0, 0, 0)
+call leds.circle(0, 0, 0, 0, 0, 0, 0, 0)
+call leds.prox.h(0, 0, 0, 0, 0, 0, 0, 0)
+call leds.prox.v(0, 0)
+call leds.temperature(0, 0)
+call prox.comm.enable(0)
+prox.comm.tx = 0
+timer.period[0] = 1500
+
+sub show_class_color
+    if SHEEP_CLASS == 1 then
+        call leds.top(0, 32, 0)
+    else
+        call leds.top(0, 0, 32)
+    end
+
+sub become_captured
+    state = 1
+    edge_phase = 0
+    edge_hits = 0
+    lost_ticks = 0
+    ir_ticks = 0
+    deliver_hits = 0
+    seeing = 0
+    see_ticks = 0
+    unsee_ticks = 0
+    follow_ok = 0
+    facing = 0
+    weak_ticks = 0
+    search_ticks = 0
+    refresh_ticks = 0
+    motor.left.target = 0
+    motor.right.target = 0
+    prox.comm.tx = 10 + SHEEP_CLASS
+    tx_ticks = 15
+    callsub show_class_color
+    call sound.freq(880, 8)
+
+# Orientacao sem deslocacao: apenas IR do pastor (comando da nossa classe).
+# Nunca confundir um obstaculo lateral com autorizacao para avancar.
+sub face_shepherd
+    facing = 0
+    if ir_ticks <= FACE_IR_TICKS then
+        ir_best = 2
+        ir_peak = sh_int[2]
+        for face_i in 0:6 do
+            if sh_int[face_i] > ir_peak then
+                ir_peak = sh_int[face_i]
+                ir_best = face_i
+            end
+        end
+        front_ir = sh_int[0]
+        for face_i in 1:4 do
+            if sh_int[face_i] > front_ir then front_ir = sh_int[face_i] end
+        end
+        rear_ir = sh_int[5]
+        if sh_int[6] > rear_ir then rear_ir = sh_int[6] end
+        front_near = prox.horizontal[1]
+        if prox.horizontal[2] > front_near then front_near = prox.horizontal[2] end
+        if prox.horizontal[3] > front_near then front_near = prox.horizontal[3] end
+        if ir_peak > 0 then
+            # A reliable frontal reflection and frontal IR agree: no need for
+            # exactly sensor 2 to have the strongest communication intensity.
+            if ir_best == 2 or ((ir_best == 1 or ir_best == 3) and prox.horizontal[2] > FACE_NEAR_MIN) or (front_near > NEAR_MIN and front_ir > 0 and front_ir >= rear_ir) then
+                facing = 1
+                search_ticks = 0
+            elseif ir_best == 0 or ir_best == 1 or ir_best == 5 then
+                search_dir = -1
+            else
+                search_dir = 1
+            end
+        end
+    end
+    if facing == 1 then
+        motor.left.target = 0
+        motor.right.target = 0
+    else
+        # Sem mensagem recente (zona cega lateral): continuar a procurar no sitio.
+        search_ticks = search_ticks + 1
+        if search_ticks >= SEARCH_FLIP then
+            search_dir = -search_dir
+            search_ticks = 0
+        end
+        motor.left.target = SEARCH_TURN * search_dir
+        motor.right.target = -SEARCH_TURN * search_dir
+    end
+
+sub become_lost
+    if state == 1 then
+        prox.comm.tx = 40 + SHEEP_CLASS
+        tx_ticks = 15
+    else
+        prox.comm.tx = 0
+        tx_ticks = 0
+    end
+    state = 0
+    edge_phase = 0
+    edge_hits = 0
+    turn = 0
+    lost_ticks = 0
+    ir_ticks = 0
+    call leds.circle(0, 0, 0, 0, 0, 0, 0, 0)
+    callsub show_class_color
+
+sub become_delivered
+    state = 2
+    prox.comm.tx = 20 + SHEEP_CLASS
+    tx_ticks = 40
+    motor.left.target = 0
+    motor.right.target = 0
+    call leds.top(0, 0, 0)
+    call leds.circle(6, 0, 6, 0, 6, 0, 6, 0)
+    call sound.freq(1320, 15)
+
+onevent timer0
+    if state == 0 then
+        call math.rand(rand_val)
+        turn = (rand_val / 360) / 2   # curvas ate +-45
+    end
+
+onevent button.forward
+    if button.forward == 1 and (enabled == 0 or state == 2) then
+        # Calibrar no interior da arena branca, com ambos os sensores sobre o branco.
+        ground_limit[0] = (prox.ground.reflected[0] / 100) * EDGE_PERCENT + (prox.ground.reflected[0] % 100) * EDGE_PERCENT / 100
+        ground_limit[1] = (prox.ground.reflected[1] / 100) * EDGE_PERCENT + (prox.ground.reflected[1] % 100) * EDGE_PERCENT / 100
+        if ground_limit[0] > 100 and ground_limit[1] > 100 then
+            enabled = 1
+            callsub become_lost
+            call prox.comm.enable(1)
+        else
+            call sound.freq(220, 10)
+        end
+    end
+
+onevent button.center
+    if button.center == 1 then
+        enabled = 0
+        state = 0
+        edge_phase = 0
+        edge_hits = 0
+        follow_ok = 0
+        tx_ticks = 0
+        prox.comm.tx = 0
+        call prox.comm.enable(0)
+        motor.left.target = 0
+        motor.right.target = 0
+        call leds.top(0, 0, 0)
+        call leds.circle(0, 0, 0, 0, 0, 0, 0, 0)
+    end
+
+onevent prox.comm
+    if enabled == 1 then
+        if prox.comm.rx == CAPTURE_CODE or prox.comm.rx == ESCORT_CODE or prox.comm.rx == CORRAL_CODE then
+            sh_int[0] = prox.comm.rx._intensities[0]
+            sh_int[1] = prox.comm.rx._intensities[1]
+            sh_int[2] = prox.comm.rx._intensities[2]
+            sh_int[3] = prox.comm.rx._intensities[3]
+            sh_int[4] = prox.comm.rx._intensities[4]
+            sh_int[5] = prox.comm.rx._intensities[5]
+            sh_int[6] = prox.comm.rx._intensities[6]
+        end
+        if state == 0 and edge_phase == 0 and prox.comm.rx == CAPTURE_CODE then
+            callsub become_captured
+        elseif state == 1 and prox.comm.rx == CAPTURE_CODE then
+            ir_ticks = 0
+            deliver_hits = 0
+            if follow_ok == 1 then
+                # Retira autorizacao de avancar, mas continua a orientar-se.
+                motor.left.target = 0
+                motor.right.target = 0
+                follow_ok = 0
+                weak_ticks = 0
+                seeing = 0
+                see_ticks = 0
+                unsee_ticks = 0
+                refresh_ticks = 0
+            end
+        elseif state == 1 and prox.comm.rx == ESCORT_CODE then
+            ir_ticks = 0
+            deliver_hits = 0
+            if follow_ok == 0 then
+                # READY: autoriza seguir, mas nao reinicia a orientacao ja em curso.
+                weak_ticks = 0
+                seeing = 0
+                see_ticks = 0
+                unsee_ticks = 0
+                refresh_ticks = 0
+                prox.comm.tx = 50 + SHEEP_CLASS
+                tx_ticks = 5
+            end
+            follow_ok = 1
+        elseif state == 1 and prox.comm.rx == CORRAL_CODE then
+            if ir_ticks > 5 then
+                deliver_hits = 0
+            end
+            ir_ticks = 0
+            follow_ok = 0
+            motor.left.target = 0
+            motor.right.target = 0
+            deliver_hits = deliver_hits + 1
+            if deliver_hits >= 3 then
+                callsub become_delivered
+            end
+        elseif state == 2 and prox.comm.rx == CORRAL_CODE and tx_ticks == 0 then
+            # Se o ACK se perdeu, responder de novo sem voltar a mover.
+            prox.comm.tx = 20 + SHEEP_CLASS
+            tx_ticks = 10
+        end
+    end
+
+onevent prox
+    if enabled == 0 then
+        motor.left.target = 0
+        motor.right.target = 0
+    else
+        if ir_ticks < 100 then
+            ir_ticks = ir_ticks + 1
+        end
+        # Rajadas: depois de dizer algo ao pastor, volta a ficar calada
+        if tx_ticks > 0 then
+            tx_ticks = tx_ticks - 1
+            if tx_ticks == 0 then
+                prox.comm.tx = 0
+            end
+        end
+
+        if state == 0 then
+            # PERDIDA: passeia e desvia de obstaculos
+            # A borda tem prioridade sobre o passeio. Recuar antes de rodar.
+            if edge_phase == 0 then
+                if prox.ground.reflected[0] < ground_limit[0] or prox.ground.reflected[1] < ground_limit[1] then
+                    edge_hits = edge_hits + 1
+                else
+                    edge_hits = 0
+                end
+                if edge_hits >= 2 then
+                    edge_phase = 1
+                    edge_ticks = EDGE_BACK_TICKS
+                    if prox.ground.reflected[0] < prox.ground.reflected[1] then
+                        edge_dir = 1
+                    else
+                        edge_dir = -1
+                    end
+                end
+            end
+            if edge_phase == 1 then
+                # Nao recuar contra outro robo.
+                if prox.horizontal[5] > OBSTACLE or prox.horizontal[6] > OBSTACLE then
+                    edge_ticks = 0
+                    motor.left.target = 0
+                    motor.right.target = 0
+                else
+                    motor.left.target = -110
+                    motor.right.target = -110
+                    edge_ticks = edge_ticks - 1
+                end
+                if edge_ticks <= 0 then
+                    edge_phase = 2
+                    edge_ticks = EDGE_TURN_TICKS
+                end
+            elseif edge_phase == 2 then
+                motor.left.target = EDGE_TURN_SPEED * edge_dir
+                motor.right.target = -EDGE_TURN_SPEED * edge_dir
+                edge_ticks = edge_ticks - 1
+                if edge_ticks <= 0 then
+                    edge_phase = 0
+                    edge_hits = 0
+                    turn = 0
+                    motor.left.target = 0
+                    motor.right.target = 0
+                end
+            elseif edge_hits > 0 then
+                motor.left.target = 0
+                motor.right.target = 0
+            elseif prox.horizontal[0] > OBSTACLE or prox.horizontal[1] > OBSTACLE then
+                motor.left.target = 130
+                motor.right.target = -90
+            elseif prox.horizontal[2] > OBSTACLE or prox.horizontal[3] > OBSTACLE or prox.horizontal[4] > OBSTACLE then
+                motor.left.target = -110
+                motor.right.target = 110
+            else
+                motor.left.target = WALK_SPEED + turn
+                motor.right.target = WALK_SPEED - turn
+            end
+
+        elseif state == 1 then
+            # CAPTURADA
+            if deliver_hits > 0 and ir_ticks > 5 then
+                deliver_hits = 0
+            end
+            near = prox.horizontal[0]
+            if prox.horizontal[1] > near then near = prox.horizontal[1] end
+            if prox.horizontal[2] > near then near = prox.horizontal[2] end
+            if prox.horizontal[3] > near then near = prox.horizontal[3] end
+            if prox.horizontal[4] > near then near = prox.horizontal[4] end
+
+            if deliver_hits > 0 and ir_ticks <= 5 then
+                # Aguardar confirmacao de entrega sem rodar durante a rajada IR.
+                motor.left.target = 0
+                motor.right.target = 0
+            elseif ir_ticks <= IR_FRESH_TICKS and follow_ok == 0 then
+                # Capturada: procurar e manter a frente para o pastor, sem avancar.
+                lost_ticks = 0
+                callsub face_shepherd
+                refresh_ticks = refresh_ticks + 1
+                if refresh_ticks >= 20 and tx_ticks == 0 then
+                    refresh_ticks = 0
+                    prox.comm.tx = 10 + SHEEP_CLASS
+                    tx_ticks = 5
+                end
+
+            elseif ir_ticks <= IR_FRESH_TICKS then
+                # READY recebido: alinhar primeiro, so depois confirmar e seguir.
+                lost_ticks = 0
+                if seeing == 0 then
+                    callsub face_shepherd
+                    if facing == 1 and front_near > NEAR_MIN and ir_ticks <= FACE_IR_TICKS then
+                        see_ticks = see_ticks + 1
+                        weak_ticks = 0
+                    else
+                        see_ticks = 0
+                        if facing == 1 and ir_ticks <= FACE_IR_TICKS then
+                            # Alinhada por IR mas sem reflexo suficiente: pede ao pastor
+                            # que se aproxime. Nunca anda em frente sem reflexo frontal.
+                            weak_ticks = weak_ticks + 1
+                            # Pequena oscilacao ocasional se a geometria do sensor for desfavoravel.
+                            if weak_ticks >= 16 then
+                                weak_ticks = 0
+                                probe_dir = -probe_dir
+                            elseif weak_ticks >= 6 then
+                                motor.left.target = 90 * probe_dir
+                                motor.right.target = -90 * probe_dir
+                            end
+                        else
+                            weak_ticks = 0
+                        end
+                    end
+                    if see_ticks >= 3 then
+                        seeing = 1
+                        unsee_ticks = 0
+                        refresh_ticks = 0
+                        prox.comm.tx = 30 + SHEEP_CLASS
+                        tx_ticks = 10
+                        # Neste ciclo ainda fica parada: primeiro confirma ao pastor.
+                    else
+                        refresh_ticks = refresh_ticks + 1
+                        if refresh_ticks >= 12 and tx_ticks == 0 then
+                            refresh_ticks = 0
+                            if facing == 1 and front_near <= NEAR_MIN and ir_ticks <= FACE_IR_TICKS then
+                                prox.comm.tx = 60 + SHEEP_CLASS
+                            else
+                                prox.comm.tx = 50 + SHEEP_CLASS
+                            end
+                            tx_ticks = 5
+                        end
+                    end
+                else
+                    # Manter a lei de seguimento que funcionou nas versoes anteriores.
+                    if near > NEAR_MIN then
+                        unsee_ticks = 0
+                        refresh_ticks = refresh_ticks + 1
+                        if refresh_ticks >= 20 and tx_ticks == 0 then
+                            refresh_ticks = 0
+                            prox.comm.tx = 30 + SHEEP_CLASS
+                            tx_ticks = 5
+                        end
+                        diff = (prox.horizontal[3] + prox.horizontal[4]) - (prox.horizontal[0] + prox.horizontal[1])
+                        steer = diff / 10
+                        if diff < 300 and diff > -300 then steer = 0 end
+                        if steer > 70 then steer = 70 end
+                        if steer < -70 then steer = -70 end
+                        speed = 0
+                        if near <= TARGET_DIST then
+                            speed = (TARGET_DIST - near) / 8
+                            if speed > FOLLOW_MAX then speed = FOLLOW_MAX end
+                            if speed < 45 then speed = 45 end
+                        end
+                        motor.left.target = speed + steer
+                        motor.right.target = speed - steer
+                    else
+                        # Perdeu-o: nunca avancar a cegas. Retomar orientacao no sitio.
+                        unsee_ticks = unsee_ticks + 1
+                        callsub face_shepherd
+                        if unsee_ticks >= 5 then
+                            seeing = 0
+                            see_ticks = 0
+                            refresh_ticks = 0
+                            prox.comm.tx = 10 + SHEEP_CLASS
+                            tx_ticks = 5
+                        end
+                    end
+                end
+
+            elseif follow_ok == 0 then
+                # Capturada, sem IR: procurar no sitio atraves da zona cega.
+                # Apenas READY autoriza deslocacao; timeout de seguranca mantido.
+                callsub face_shepherd
+                lost_ticks = lost_ticks + 1
+                if lost_ticks >= FROZEN_TIMEOUT_TICKS then
+                    callsub become_lost
+                end
+
+            else
+                # A segui-lo mas deixou de o ouvir: requer nova orientacao antes de avancar.
+                seeing = 0
+                see_ticks = 0
+                lost_ticks = lost_ticks + 1
+                if lost_ticks >= TIMEOUT_TICKS then
+                    callsub become_lost
+                elseif lost_ticks >= 20 then
+                    motor.left.target = 0
+                    motor.right.target = 0
+                elseif prox.horizontal[5] / 2 + sh_int[5] / 2 > prox.horizontal[6] / 2 + sh_int[6] / 2 then
+                    motor.left.target = -100
+                    motor.right.target = 100
+                else
+                    motor.left.target = 100
+                    motor.right.target = -100
+                end
+            end
+
+        elseif state == 2 then
+            # NO CURRAL: parada
+            motor.left.target = 0
+            motor.right.target = 0
+        end
+    end

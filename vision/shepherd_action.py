@@ -2,9 +2,9 @@
 
 Como funciona (o pastor fala com a ovelha por IR; a ovelha responde):
   1. CACAR      vai ter com a ovelha mais proxima; perto dela emite 1 ("estas capturada").
-                Ela responde 10+classe (10 azul, 11 verde) e fica PARADA enquanto ouvir 1.
-  2. ESCOLTAR   com ela parada, da-lhe a volta ate ficar entre ela e o curral, chega-se a ela e
-                vira-lhe a traseira. So entao emite 3 ("procura-me"): ela roda no sitio ate o ver e
+                Ela responde 10+classe (10 azul, 11 verde) e orienta-se no sitio, sem avancar.
+  2. ESCOLTAR   com ela sem avancar, da-lhe a volta ate ficar entre ela e o curral, chega-se a ela e
+                vira-lhe a traseira. So entao emite 3 ("READY"): ela pode seguir quando alinhada e
                 responde 30 ("vejo-te"). So arranca para o curral depois desse 30. Se ela o perder,
                 ela diz 10 e ele espera; se ficar longe, volta atras dela e repete.
   3. ATRAVESSAR passa pelo curral com ela atras ate ela estar la dentro.
@@ -14,10 +14,11 @@ Como funciona (o pastor fala com a ovelha por IR; a ovelha responde):
 
 from __future__ import annotations
 
+import re
 import time
 from collections.abc import Callable
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from math import atan2, cos, degrees, dist, pi, radians, sin, sqrt
 from typing import TYPE_CHECKING
 
@@ -38,15 +39,20 @@ STOP = (0, 0)
 
 # --- Codigos IR -------------------------------------------------------------------------------
 BEACON_OFF = 0
-BEACON_CAPTURE = 1         # "estas capturada / fica parada"
-BEACON_ESCORT = 3          # "procura-me e segue-me"
+BEACON_CAPTURE = 1         # "capturada / orienta-te sem avancar"
+BEACON_ESCORT = 3          # "READY / podes seguir-me quando alinhada"
 BEACON_CORRAL = 12         # "entregue" (nao 2: um 3 mal recebido virava 2)
 CLASS_CODE = {"blue": 0, "green": 1}
+# Codigos de comando separados por classe; respostas continuam 10/11, 30/31, 20/21.
+# Azul: 1/3/12; verde: 101/103/112.
+GREEN_BEACON_OFFSET = 100
 ACK_CAPTURED = 10          # ovelha: capturada, mas nao o ve          (+ classe: 10 azul, 11 verde)
 ACK_SEEING = 30            # ovelha: ve-lhe a traseira, vai segui-lo
 ACK_DELIVERED = 20         # ovelha: entregue
 ACK_LOST = 40              # ovelha: desistiu, voltou a passear
-ACK_FRESH = 1.5            # captura confirmada se ouviu 10/30 ha menos disto (s)
+ACK_SEARCHING = 50         # ovelha: recebeu READY (50/51)
+ACK_TOO_FAR = 60           # alinhada por IR, sem reflexo frontal suficiente (60/61)
+ACK_FRESH = 3.2            # captura confirmada se ouviu 10/30 ha menos disto (s)
 
 # --- Escala: lado do quadrado PRETO do ArUco do pastor, medido com uma regua (cm) ------------
 # Todas as distancias abaixo sao em cm reais, centro a centro (o Thymio tem ~11 cm).
@@ -55,7 +61,7 @@ SHEPHERD_MARKER_CM = 5.6
 # --- Cacar ------------------------------------------------------------------------------------
 CAPTURE_IR_CM = 35         # so emite 1 com a ovelha a menos disto
 CAPTURE_RANGE_CM = 25      # abaixo disto aproxima-se devagar
-CONTACT_CM = 20            # abaixo disto para
+CONTACT_CM = 17            # abaixo disto para
 ORBIT_AFTER = 4.0          # encostado sem captura: espera isto (ela costuma passar-lhe a frente);
 ORBIT_STEP_DEG = 40        # se ela nao se mexer, da-lhe a volta aos poucos
 MIN_SHEEP_GAP_CM = 11      # mancha a menos disto do pastor e o proprio pastor, nunca uma ovelha
@@ -63,24 +69,33 @@ DELIVERED_IGNORE_CM = 20   # ignora ovelhas a menos disto de um curral (ja entre
 
 # --- Escoltar ---------------------------------------------------------------------------------
 CARRIED_MAX_CM = 45        # a ovelha levada e a mancha mais perto do pastor, ate esta distancia
-RETURN_CM = 30             # ovelha mais longe do que isto -> volta atras dela (IR=1)
-RESUME_CM = 19             # ...e volta a escoltar quando esta a menos disto
-STAGE_ANGLE = 20           # "entre ela e o curral": dentro deste cone, visto da ovelha (graus)
-STAGE_RADIUS_CM = 22       # da-lhe a volta a esta distancia
-STAGE_STEP_DEG = 50
-STAGE_SPEED = 130
+RETURN_CM = 24             # ovelha mais longe do que isto -> volta atras dela (IR=1)
+RESUME_CM = 15.5           # aproximacao final antes de pedir seguimento (centro a centro)
+STAGE_ANGLE = 35           # tolerancia angular para ja estar do lado do curral
+STAGE_LATERAL_CM = 7.0      # tolerancia lateral (perspetiva/centro do LED)
+STAGE_GAP_DEADBAND_CM = 1.0 # evita alternar aproximacao e arco a cada frame
+STAGE_RADIUS_CM = 18       # da-lhe a volta a esta distancia
+STAGE_STEP_DEG = 30
+STAGE_SPEED = 75
+STAGE_PIVOT_SPEED = 65
+STAGE_REACHED_CM = 2.0
+HANDOFF_APPROACH_TOL_CM = 0.6
+HANDOFF_APPROACH_SPEED = 55
+STAGE_ANCHOR_DEADBAND_CM = 3.5
 ALIGN_AWAY_ANGLE = 15      # virar-lhe a traseira com esta tolerancia (graus)
-ALIGN_BIAS_DEG = 30        # ...ja ate 30 graus virado para o curral (depois curva menos)
+ALIGN_BIAS_DEG = 10        # ...ja ate 30 graus virado para o curral (depois curva menos)
 ALIGN_MIN_TURN = 45        # abranda ao chegar ao angulo (a camara tem atraso)
 ALIGN_MAX_TURN = 80        # devagar: a rodar depressa o ArUco fica tremido
-ALIGN_SETTLE = 0.6         # so da a viragem por feita depois de parado e confirmado na camara
-FREEZE_MIN = 1.0           # emite 1 pelo menos isto antes de passar a 3
-SEE_WAIT_MAX = 10.0        # espera ate isto pelo "vejo-te"; depois repete (para, vira, pede)
-SETTLE_AFTER_TURN = 1.5    # depois de rodar no sitio, espera um bocado antes de andar
+ALIGN_SETTLE = 0.3         # so da a viragem por feita depois de parado e confirmado na camara
+FREEZE_MIN = 0.4           # emite 1 pelo menos isto antes de passar a 3
+HANDOFF_RECEIPT_TIMEOUT = 10.0  # no ACK 50/51 or 30/31: retry closer
+HANDOFF_SEARCH_TIMEOUT = 18.0  # ACK 50/51: let the sheep finish its search
+SEE_WAIT_MAX = 12.0        # espera ate isto pelo "vejo-te"; depois repete (para, vira, pede)
+SETTLE_AFTER_TURN = 1.1    # depois de rodar no sitio, espera um bocado antes de andar
 STEP_TURN_ANGLE = 40       # curral a mais disto: roda em passos (no sitio, max STEP_TURN_DEG, e
 STEP_TURN_DEG = 30         # depois STEP_SEGMENT_CM a direito para ela voltar a ficar atras);
 STEP_SEGMENT_CM = 8        # abaixo disto, curvas suaves
-ESCORT_MAX_DIFF = 25       # curva suave: diferenca maxima entre rodas (~23 cm de raio)
+ESCORT_MAX_DIFF = 22       # curva suave: diferenca maxima entre rodas (~23 cm de raio)
 ESCORT_LOST_TIMEOUT = 3.0  # sem ver a ovelha ha mais disto: volta a cacar
 
 # --- Curral -----------------------------------------------------------------------------------
@@ -92,14 +107,28 @@ PASS_TIMEOUT = 8.0
 DROP_DURATION = 2.5        # parado a emitir 12
 DROP_MAX = 7.0             # sem resposta: roda devagar a emitir 12 ate isto
 LEAVE_DURATION = 1.5
+HANDOFF_MAX_CM = 18.5
+HANDOFF_MIN_CM = 14.5
+MAX_HANDOFF_RETRIES = 3
+HANDOFF_LOST_GAP_CM = 19.5
+FOLLOW_WAIT_CM = 20.0
+FOLLOW_RESUME_CM = 18.0
+STAGE_SAFE_GAP_CM = 14.0
+POSE_GRACE = 0.6
+AVOID_CLEARANCE_CM = 16.0
+AVOID_WAYPOINT_CM = 24.0
+AVOID_SPEED = 100
+MOVING_SHEEP_AHEAD_CM = 26.0
+MOVING_SHEEP_WIDTH_CM = 15.0
+MOVING_SHEEP_CLOSE_CM = 14.0
+MOVING_SHEEP_CLEAR_TIME = 0.7
 
 # --- Velocidades ------------------------------------------------------------------------------
 FORWARD_SPEED = 210
-CREEP_SPEED = 70
-ESCORT_SPEED = 100
+CREEP_SPEED = 90
+ESCORT_SPEED = 110
 TURN_SPEED = 95
 ESCORT_TURN_SPEED = 110
-LEAVE_SPEED = 160
 DROP_SWEEP_SPEED = 70
 PIVOT_ANGLE = 50           # acima disto roda no sitio; abaixo, curva enquanto anda
 STEER_GAIN = 2.0           # diferenca entre rodas por grau de erro
@@ -107,6 +136,14 @@ STEER_GAIN = 2.0           # diferenca entre rodas por grau de erro
 SHEPHERD_BEACON_PROGRAM = """
 var ack = 0
 var ack_count = 0
+var speed_age = 0
+var requested_left = 0
+var requested_right = 0
+var front_max = 0
+var rear_max = 0
+var stop_prox = 3200
+
+timer.period[0] = 200
 
 call leds.top(0, 0, 0)
 call leds.temperature(0, 0)
@@ -114,14 +151,53 @@ call leds.prox.h(0, 0, 0, 0, 0, 0, 0, 0)
 call leds.prox.v(0, 0)
 call prox.comm.enable(1)
 prox.comm.tx = 0
+motor.left.target = 0
+motor.right.target = 0
 
 onevent prox.comm
     ack = prox.comm.rx
     ack_count = (ack_count + 1) % 1000
 
+sub apply_speed
+    front_max = prox.horizontal[2]
+    if prox.horizontal[0] > front_max then front_max = prox.horizontal[0] end
+    if prox.horizontal[1] > front_max then front_max = prox.horizontal[1] end
+    if prox.horizontal[3] > front_max then front_max = prox.horizontal[3] end
+    if prox.horizontal[4] > front_max then front_max = prox.horizontal[4] end
+    rear_max = prox.horizontal[5]
+    if prox.horizontal[6] > rear_max then rear_max = prox.horizontal[6] end
+    if speed_age >= 6 then
+        motor.left.target = 0
+        motor.right.target = 0
+    elseif requested_left + requested_right > 0 and front_max >= stop_prox then
+        motor.left.target = 0
+        motor.right.target = 0
+    elseif requested_left + requested_right < 0 and rear_max >= stop_prox then
+        motor.left.target = 0
+        motor.right.target = 0
+    else
+        motor.left.target = requested_left
+        motor.right.target = requested_right
+    end
+
 onevent speed
-    motor.left.target = event.args[0]
-    motor.right.target = event.args[1]
+    speed_age = 0
+    requested_left = event.args[0]
+    requested_right = event.args[1]
+    callsub apply_speed
+
+onevent prox
+    callsub apply_speed
+
+onevent timer0
+    if speed_age < 10 then
+        speed_age = speed_age + 1
+    end
+    if speed_age >= 6 then
+        motor.left.target = 0
+        motor.right.target = 0
+        prox.comm.tx = 0
+    end
 
 onevent beacon
     prox.comm.tx = event.args[0]
@@ -181,12 +257,14 @@ def _steer_toward(shepherd, front, target, prefix, beacon, speed=FORWARD_SPEED, 
 
 class ShepherdController:
     """hunting -> escorting -> passing -> dropping -> leaving -> hunting.
-    O pastor nunca fica calado por causa de uma falha da camara (continua a emitir)."""
+    Para com pose desatualizada; conserva a comunicacao durante uma falha breve."""
 
     def __init__(self):
         self.run_start: float | None = None      # 1.a chamada (depois de carregar em S)
         self.first_capture: float | None = None  # 1.a captura da ovelha que esta a ser levada
         self.deliveries = 0
+        self.delivered_positions = {}
+        self.avoid_side = {}
         self.heard: dict = {}
         self.reset()
 
@@ -196,6 +274,8 @@ class ShepherdController:
         self.state = "hunting"
         self.state_since = 0.0
         self.last_target_class: str | None = None
+        self.capture_requested_at: float | None = None
+        self.first_capture = None
         self.carrying_class: str | None = None
         self.last_captured_time = 0.0       # ultima vez que a camara viu a ovelha levada
         self.last_sheep_pos = None          # ...e onde (em cima do papel do curral deixa de se ver)
@@ -208,6 +288,7 @@ class ShepherdController:
         self.align_pending = False          # falta virar-lhe a traseira
         self.align_since: float | None = None
         self.align_ok_since: float | None = None
+        self.handoff_pending = False
         self.follow_since = -1e9            # quando passou a emitir 3, ja de costas para ela
         self.see_wait_start: float | None = None
         self.escort_pivoting = False
@@ -216,6 +297,19 @@ class ShepherdController:
         self.arc_sign = 0
         self.step_heading0 = None           # rumo no inicio de um passo de rotacao
         self.segment_from = None            # posicao no inicio do troco a direito
+        self.handshake_attempt = 0
+        self.stage_side = 0
+        self.stage_radius = STAGE_RADIUS_CM
+        self.stage_anchor = None
+        self.stage_waypoint = None
+        self.stage_turn_sign = 0
+        self.stage_pivoting = False
+        self.catchup_wait = False
+        self.pose_missing_since = None
+        self.avoid_side.clear()
+        self.obstacle_wait_since = None
+        self.obstacle_clear_since = None
+        self.obstacle_beacon = BEACON_OFF
         self._gap_cm = 0.0                  # distancia pastor-ovelha no ultimo frame (cm)
 
     # --- O que a ovelha disse por IR ----------------------------------------------------------
@@ -236,12 +330,14 @@ class ShepherdController:
         """Ja ouviu um 'vejo-te' (30) depois de lhe pedir para o procurar (3)?"""
         return self.heard.get(ACK_SEEING + self._k(), -1e9) > self.follow_since
 
-    def _sheep_sees_me(self):
+    def _sheep_sees_me(self, now):
         """O ultimo que ela disse foi 'vejo-te' (30), depois do ultimo 'nao te vejo' (10), da ultima
         rotacao e do pedido 'procura-me'? (um 30 antigo podia ser de ela lhe ver a frente)"""
         k = self._k()
-        return self.heard.get(ACK_SEEING + k, -1e9) > max(self.heard.get(ACK_CAPTURED + k, -1e9),
-                                                         self.pivot_started, self.follow_since)
+        seen_at = self.heard.get(ACK_SEEING + k, -1e9)
+        return (now - seen_at <= ACK_FRESH
+                and seen_at > max(self.heard.get(ACK_CAPTURED + k, -1e9),
+                                  self.pivot_started, self.follow_since))
 
     # --- Geometria ----------------------------------------------------------------------------
     @staticmethod
@@ -253,43 +349,185 @@ class ShepherdController:
         return degrees((b - a + pi) % (2 * pi) - pi)
 
     @staticmethod
-    def _stage_waypoint(shepherd, sheep, offset, ppc):
-        """Proximo ponto da volta a ovelha, a STAGE_RADIUS_CM, a caminho do lado do curral."""
-        ox, oy = sheep.center
-        a = atan2(shepherd.center[1] - oy, shepherd.center[0] - ox)
-        step = radians(max(-STAGE_STEP_DEG, min(STAGE_STEP_DEG, offset)))
-        r = STAGE_RADIUS_CM * ppc
-        return Waypoint((round(ox + r * cos(a + step)), round(oy + r * sin(a + step))))
+    def _lead_position(shepherd, sheep, corral, ppc):
+        """Check the order sheep -> shepherd -> corral, independent of heading."""
+        sx, sy = sheep.center
+        dx, dy = corral.center[0] - sx, corral.center[1] - sy
+        length = sqrt(dx * dx + dy * dy)
+        if length < 1:
+            return False
+        x, y = shepherd.center[0] - sx, shepherd.center[1] - sy
+        along = (x * dx + y * dy) / length
+        lateral = abs(x * dy - y * dx) / length
+        # When the sheep is very near the corral, a safe following gap may
+        # require the shepherd to stand just beyond it on the same ray.
+        between = 0 < along <= length or (0 < along <= HANDOFF_MAX_CM * ppc
+                                           and length < HANDOFF_MAX_CM * ppc)
+        offset = ShepherdController._corral_side_offset(shepherd, sheep, corral)
+        return between and (abs(offset) <= STAGE_ANGLE or lateral <= STAGE_LATERAL_CM * ppc)
+
+    def _stage_waypoint(self, shepherd, sheep, offset, ppc, observed=None):
+        """Choose a short, collision-checked arc; keep the chosen side until blocked."""
+        origin, center = shepherd.center, sheep.center
+        a = atan2(origin[1] - center[1], origin[0] - center[0])
+        gap = dist(origin, center) / ppc
+        def point(angle, radius):
+            return (round(center[0] + radius * ppc * cos(angle)),
+                    round(center[1] + radius * ppc * sin(angle)))
+        def safe(start, end):
+            if self._segment_gap(start, end, center) < min(gap, STAGE_SAFE_GAP_CM) * ppc - 1:
+                return False
+            if observed is not None:
+                live = observed.center
+                live_clearance = min(dist(start, live), STAGE_SAFE_GAP_CM * ppc)
+                if self._segment_gap(start, end, live) < live_clearance - 1:
+                    return False
+            return self._parked_path_clear(start, end, ppc)
+        # Close radially before orbiting (never run a large circle at the capture range).
+        # If the radial approach is obstructed, evaluate both arc directions instead.
+        options = []
+        for radius in (self.stage_radius,):
+            radial = point(a, radius)
+            if (gap > radius + 2.0 or gap < STAGE_SAFE_GAP_CM) and safe(origin, radial):
+                options.append((0, radius, radial, 0.0))
+                break
+        if options:
+            return Waypoint(options[0][2])
+        # On the corral-facing side, prefer a direct short correction over
+        # an arc (only if neither the sheep nor a parked robot blocks it).
+        direct = point(a + radians(offset), RESUME_CM)
+        if abs(offset) < 90 and safe(origin, direct):
+            self.stage_side = 0
+            return Waypoint(direct)
+        if abs(offset) < 0.1:
+            return None
+        short = 1 if offset > 0 else -1
+        for side in (short, -short):
+            total = abs(offset) if side == short else 360 - abs(offset)
+            for radius in (STAGE_RADIUS_CM, 20.0):
+                remaining = max(0.0, total - STAGE_ANGLE / 2)
+                points = []
+                swept = 0.0
+                while swept < remaining:
+                    swept += min(STAGE_STEP_DEG, remaining - swept)
+                    points.append(point(a + side * radians(swept), radius))
+                if not points:
+                    continue
+                if all(safe(p, q) for p, q in zip([origin] + points[:-1], points)):
+                    # Reject a final handoff point that is blocked by a delivered sheep.
+                    final = point(a + radians(offset), RESUME_CM)
+                    if safe(points[-1], final):
+                        options.append((side, radius, points[0], total + (radius - STAGE_RADIUS_CM)*2))
+        if not options:
+            return None
+        same_side = [o for o in options if o[0] == self.stage_side]
+        side, radius, target, _ = min(same_side or options, key=lambda o: o[3])
+        self.stage_side, self.stage_radius = side, radius
+        return Waypoint(target)
+
+    def _stable_stage_target(self, sheep, ppc):
+        """The LED centroid moves when a captured sheep rotates in place.
+        Keep a local anchor until the observed displacement is substantial.
+        Actual observations remain in use for collision and gap checks.
+        """
+        if self.stage_anchor is None:
+            self.stage_anchor = sheep.center
+        elif dist(self.stage_anchor, sheep.center) > STAGE_ANCHOR_DEADBAND_CM * ppc:
+            self.stage_anchor = sheep.center
+            self.stage_waypoint = None
+            self.stage_turn_sign = 0
+            self.stage_pivoting = False
+        return Waypoint(self.stage_anchor)
+
+    def _stage_drive(self, shepherd, front, target, ppc, label, speed):
+        """Turn slowly and keep the turn direction near the +/-180 discontinuity."""
+        angle = bearing(shepherd, front, target.center)
+        if angle is None or dist(shepherd.center, target.center) <= STAGE_REACHED_CM * ppc:
+            self.stage_turn_sign = 0
+            self.stage_pivoting = False
+            return Action(STOP, label + " | waypoint reached", target, BEACON_CAPTURE)
+        if self.stage_pivoting and abs(angle) <= 16:
+            self.stage_pivoting = False
+            self.stage_turn_sign = 0
+        if self.stage_pivoting or abs(angle) > 30:
+            self.stage_pivoting = True
+            if not self.stage_turn_sign or abs(angle) < 140:
+                self.stage_turn_sign = 1 if angle > 0 else -1
+            t = self.stage_turn_sign * STAGE_PIVOT_SPEED
+            return Action((t, -t), label + (" | Turn right" if t > 0 else " | Turn left"),
+                          target, BEACON_CAPTURE)
+        return _steer_toward(shepherd, front, target, label, BEACON_CAPTURE, speed, STAGE_PIVOT_SPEED)
+
+    def _handoff_gap_goal(self):
+        # Each unsuccessful handshake must produce an actual smaller gap.
+        return max(HANDOFF_MIN_CM, RESUME_CM - self.handshake_attempt * 1.0)
+
+    def _handoff_approach(self, shepherd, front, sheep, ppc, desired_gap):
+        """Move radially to the requested gap; reverse slowly if already facing away."""
+        sx, sy = sheep.center
+        gap = dist(shepherd.center, sheep.center) / ppc
+        if gap <= 0 or abs(gap - desired_gap) <= HANDOFF_APPROACH_TOL_CM:
+            return None
+        a = atan2(shepherd.center[1] - sy, shepherd.center[0] - sx)
+        goal = (round(sx + desired_gap * ppc * cos(a)),
+                round(sy + desired_gap * ppc * sin(a)))
+        target = Waypoint(goal)
+        label = f"Escort {self.carrying_class} | close gap {gap:.1f}->{desired_gap:.1f} cm"
+        if not self._stage_path_clear(shepherd, sheep, goal, ppc):
+            return Action(STOP, label + " | blocked", target, BEACON_CAPTURE)
+        angle = bearing(shepherd, front, goal)
+        if angle is None:
+            return Action(STOP, label + " | heading unknown", target, BEACON_CAPTURE)
+        # Keep the rear towards the sheep if already aligned for the handoff.
+        # The onboard rear proximity guard remains active.
+        if gap > desired_gap and abs(angle) >= 160:
+            error = (angle % 360) - 180
+            correction = max(-15, min(15, round(error)))
+            return Action((-HANDOFF_APPROACH_SPEED + correction,
+                           -HANDOFF_APPROACH_SPEED - correction),
+                          label + " | slow reverse", target, BEACON_CAPTURE)
+        # Do not use the 2 cm arc waypoint tolerance for this short movement.
+        return _steer_toward(shepherd, front, target, label, BEACON_CAPTURE,
+                             HANDOFF_APPROACH_SPEED, STAGE_PIVOT_SPEED)
+
+    def _stage_path_clear(self, shepherd, sheep, goal, ppc):
+        initial = dist(shepherd.center, sheep.center)
+        clearance = min(initial, STAGE_SAFE_GAP_CM * ppc)
+        return (self._segment_gap(shepherd.center, goal, sheep.center) >= clearance - 1
+                and self._parked_path_clear(shepherd.center, goal, ppc))
 
     def _corral(self, detections):
         return detections.blue_corral if self.carrying_class == "blue" else detections.green_corral
 
     def _carried_blob(self, detections, shepherd):
-        """A ovelha levada e a mancha (de qualquer cor) mais perto do pastor."""
+        """Segue apenas a classe capturada; evita trocar azul por verde na escolta.
+
+        Se houver varias ovelhas da mesma classe, prefere a posicao vista no frame
+        anterior. Sem uma identificacao unica, isto nao e seguimento multi-ID perfeito.
+        """
         if shepherd is None or self.carrying_class is None:
             return []
-        blobs = detections.blue_sheep + detections.green_sheep
+        blobs = (detections.blue_sheep if self.carrying_class == "blue"
+                 else detections.green_sheep)
         ppc = px_per_cm(shepherd)
         near = [b for b in blobs
                 if MIN_SHEEP_GAP_CM * ppc <= dist(b.center, shepherd.center) <= CARRIED_MAX_CM * ppc]
-        return [min(near, key=lambda b: dist(b.center, shepherd.center))] if near else []
+        if not near:
+            return []
+        reference = self.last_sheep_pos if self.last_sheep_pos is not None else shepherd.center
+        return [min(near, key=lambda b: dist(b.center, reference))]
 
     def _beacon(self):
         if self.state == "escorting" and (self.returning or self.align_pending):
-            return BEACON_CAPTURE   # a meio de se posicionar: ela fica parada
+            return BEACON_CAPTURE   # a meio de se posicionar: ela so roda, nao avanca
         return BEACON_ESCORT if self.state in ("escorting", "passing") else BEACON_CAPTURE
 
     def _enter(self, state, now):
         print(f"[{now:8.1f}] pastor: {self.state} -> {state}", flush=True)
         if state == "escorting" and self.state == "hunting" and self.first_capture is None:
             self.first_capture = now
-        if state == "dropping":
-            self.deliveries += 1
-            since_capture = now - (self.first_capture if self.first_capture is not None else now)
-            since_start = now - (self.run_start if self.run_start is not None else now)
-            print(f"*** ENTREGA #{self.deliveries}: {since_capture:.1f} s desde a 1.a captura | "
-                  f"{since_start:.1f} s desde o inicio ***", flush=True)
-            self.first_capture = None
+        # Entrar em 'dropping' e apenas uma tentativa; a entrega so e contada
+        # depois da resposta IR 20+classe recebida nesta tentativa.
         self.state = state
         self.state_since = now
 
@@ -335,10 +573,47 @@ class ShepherdController:
         self.segment_from = shepherd.center
         return straight
 
+    def _start_return(self):
+        """Freeze the sheep before moving; a new handoff requires a new ACK."""
+        self.returning = True
+        self.align_pending = False
+        self.staged = False
+        self.align_since = None
+        self.align_ok_since = None
+        self.see_wait_start = None
+        self.handoff_pending = False
+        self.follow_since = float("inf")
+        self.escort_pivoting = False
+        self.step_heading0 = None
+        self.segment_from = None
+        self.catchup_wait = False
+        self.stage_side = 0
+        self.stage_radius = STAGE_RADIUS_CM
+        self.stage_anchor = None
+        self.stage_waypoint = None
+        self.stage_turn_sign = 0
+        self.stage_pivoting = False
+
+    def _distance_guard(self, sheep, now):
+        """Don't keep driving away from a follower at the limit of IR range."""
+        if self._gap_cm > RETURN_CM or (not self._sheep_sees_me(now)
+                                       and self._gap_cm > HANDOFF_LOST_GAP_CM):
+            self._start_return()
+            return Action(STOP, f"Escort {self.carrying_class} | freeze and close gap", sheep,
+                          beacon=BEACON_CAPTURE)
+        if self._gap_cm > FOLLOW_WAIT_CM:
+            self.catchup_wait = True
+        if self.catchup_wait and self._gap_cm > FOLLOW_RESUME_CM:
+            return Action(STOP, f"Escort {self.carrying_class} | waiting for sheep to catch up", sheep,
+                          beacon=BEACON_ESCORT)
+        self.catchup_wait = False
+        return None
+
     def _escort_move(self, action, now):
         """So deixa andar com a ovelha a ve-lo; senao espera (ou volta para junto dela)."""
         left, right = action.wheels
-        if left == -right and left != 0 and self._handshake_done():   # rodar no sitio (nunca antes do 30)
+        if left == -right and left != 0 and (self._sheep_sees_me(now) or
+                (self.escort_pivoting and now - self.pivot_started < 2.5)):   # rodar no sitio (nunca antes do 30)
             if not self.escort_pivoting:
                 self.pivot_started = now
             self.escort_pivoting = True
@@ -348,15 +623,16 @@ class ShepherdController:
             self.settle_until = now + SETTLE_AFTER_TURN
             return Action(STOP, f"Escort {self.carrying_class} | letting sheep catch up [IR=3]",
                           action.target, beacon=BEACON_ESCORT)
-        if self._sheep_sees_me():
+        if self._sheep_sees_me(now):
             self.see_wait_start = None
+            self.handshake_attempt = 0
             return action
         if self.see_wait_start is None:
             self.see_wait_start = now
-        if self._gap_cm > RESUME_CM + 4 and not self._handshake_done():
+        if self._gap_cm > RETURN_CM:
             # Ela so roda no sitio: se esta longe demais para o ver, e ele que volta para junto dela
             self.see_wait_start = None
-            self.returning = True
+            self._start_return()
             return Action(STOP, f"Escort {self.carrying_class} | too far for her, going back [IR=1]",
                           action.target, beacon=BEACON_CAPTURE)
         if now - self.see_wait_start < SEE_WAIT_MAX:
@@ -364,9 +640,48 @@ class ShepherdController:
                           action.target, beacon=BEACON_ESCORT)
         # Nao respondeu: NAO arranca sem ela. Repete: manda-a parar (1), vira-se, volta a pedir (3)
         self.see_wait_start = None
-        self.align_pending = True
-        return Action(STOP, f"Escort {self.carrying_class} | no answer, retrying [IR=1]",
+        self.handshake_attempt += 1
+        if self.handshake_attempt > MAX_HANDOFF_RETRIES:
+            self.reset()
+            return Action(STOP, "Handshake failed | recapturing [IR=0]", beacon=BEACON_OFF)
+        self._start_return()
+        return Action(STOP, f"Escort {self.carrying_class} | no answer, moving closer [IR=1]",
                       action.target, beacon=BEACON_CAPTURE)
+
+    def _wait_for_handoff(self, sheep, now):
+        """After READY, stay still until a fresh visual-follow acknowledgement."""
+        if not self.handoff_pending:
+            return None
+        if self._sheep_sees_me(now):
+            self.handoff_pending = False
+            self.see_wait_start = None
+            self.handshake_attempt = 0
+            return None
+        if self.see_wait_start is None:
+            self.see_wait_start = now
+        accepted = self.heard.get(ACK_SEARCHING + self._k(), -1e9) > self.follow_since
+        timeout = HANDOFF_SEARCH_TIMEOUT if accepted else HANDOFF_RECEIPT_TIMEOUT
+        elapsed = now - self.see_wait_start
+        # Small camera distance variations must not cancel an ongoing search.
+        far_at = self.heard.get(ACK_TOO_FAR + self._k(), -1e9)
+        needs_closer = (far_at > self.follow_since and now - far_at <= ACK_FRESH
+                        and far_at > self.heard.get(ACK_SEEING + self._k(), -1e9))
+        # A fresh explicit request is stronger evidence than waiting for a timeout.
+        # Only retry early when there is room for a genuinely closer, safe approach.
+        next_gap = max(HANDOFF_MIN_CM, RESUME_CM - (self.handshake_attempt + 1) * 1.0)
+        can_close = self._gap_cm > next_gap + HANDOFF_APPROACH_TOL_CM
+        retry_now = needs_closer and can_close and elapsed >= 0.8
+        if self._gap_cm <= RETURN_CM and elapsed < timeout and not retry_now:
+            label = ("sheep requests closer (at safe gap; waiting for alignment)" if needs_closer
+                     else "sheep searching (ACK received)" if accepted else "READY sent, waiting for receipt")
+            return Action(STOP, f"Escort {self.carrying_class} | {label} [IR=3]", sheep, BEACON_ESCORT)
+        self.handshake_attempt += 1
+        if self.handshake_attempt > MAX_HANDOFF_RETRIES:
+            self.reset()
+            return Action(STOP, "Handoff failed | recapturing [IR=0]", beacon=BEACON_OFF)
+        self._start_return()
+        reason = "sheep requests closer" if retry_now else "handoff retry"
+        return Action(STOP, f"Escort {self.carrying_class} | {reason}, close gap [IR=1]", sheep, BEACON_CAPTURE)
 
     def _align_back(self, detections, shepherd, front, sheep, corral, now):
         """Vira-lhe a traseira (IR=1, ela parada). Devolve uma Action enquanto nao acabar, ou None."""
@@ -374,6 +689,7 @@ class ShepherdController:
         a = atan2(sy - sheep.center[1], sx - sheep.center[0])            # direcao "fugir dela"
         to_corral = atan2(corral.center[1] - sy, corral.center[0] - sx)
         d = (to_corral - a + pi) % (2 * pi) - pi
+        # Aim the rear at the sheep, including retries. Avoid turning away from the IR receiver.
         a += max(-radians(ALIGN_BIAS_DEG), min(radians(ALIGN_BIAS_DEG), d))
         away = Waypoint((round(sx + 100 * cos(a)), round(sy + 100 * sin(a))))
         if self.align_since is None:
@@ -382,10 +698,17 @@ class ShepherdController:
         if not getattr(detections, "shepherd_fresh", True):
             return Action(STOP, label, away, beacon=BEACON_CAPTURE)   # ArUco de um frame antigo: espera
         angle = bearing(shepherd, front, away.center)
-        if angle is not None and abs(angle) > ALIGN_AWAY_ANGLE:
+        if angle is None:
             self.align_ok_since = None
-            turn = max(ALIGN_MIN_TURN, min(ALIGN_MAX_TURN, round(3 * abs(angle))))
-            return Action((turn, -turn) if angle > 0 else (-turn, turn), label, away, beacon=BEACON_CAPTURE)
+            return Action(STOP, label, away, beacon=BEACON_CAPTURE)
+        if abs(angle) > ALIGN_AWAY_ANGLE:
+            self.align_ok_since = None
+            turn = max(ALIGN_MIN_TURN, min(STAGE_PIVOT_SPEED, round(3 * abs(angle))))
+            if not self.stage_turn_sign or abs(angle) < 140:
+                self.stage_turn_sign = 1 if angle > 0 else -1
+            turn *= self.stage_turn_sign
+            return Action((turn, -turn), label, away, beacon=BEACON_CAPTURE)
+        self.stage_turn_sign = 0
         if self.align_ok_since is None:
             self.align_ok_since = now
         if now - self.align_ok_since < ALIGN_SETTLE or now - self.align_since < FREEZE_MIN:
@@ -397,28 +720,226 @@ class ShepherdController:
         self.step_heading0 = None
         self.segment_from = None
         self.follow_since = now
-        self.see_wait_start = None
+        self.handoff_pending = True
+        self.see_wait_start = now
         self.escort_pivoting = False
         return None
 
+    @staticmethod
+    def _segment_gap(start, end, point):
+        dx, dy = end[0] - start[0], end[1] - start[1]
+        denom = dx * dx + dy * dy
+        if denom == 0:
+            return dist(start, point)
+        t = max(0.0, min(1.0, ((point[0] - start[0]) * dx + (point[1] - start[1]) * dy) / denom))
+        return dist((start[0] + t * dx, start[1] + t * dy), point)
+
+    def _parked_path_clear(self, start, end, ppc):
+        """Allow escape from a clearance disk only in the outward direction."""
+        clearance = AVOID_CLEARANCE_CM * ppc
+        for point in self.delivered_positions.values():
+            initial = dist(start, point)
+            closest = self._segment_gap(start, end, point)
+            if initial < clearance:
+                if closest < initial - 0.1 or dist(end, point) <= initial:
+                    return False
+            elif closest < clearance:
+                return False
+        return True
+
+    def _avoid_obstacles(self, detections, front, action, cls, delivered_only=False):
+        shepherd = detections.shepherd
+        if (shepherd is None or front is None or not getattr(detections, "shepherd_fresh", True)
+                or action.target is None or action.wheels == STOP):
+            return action
+        # Plan before choosing the turn, otherwise the original heading and
+        # the detour heading can alternate on consecutive frames.
+        if sum(action.wheels) < 0:
+            return action
+        ppc = px_per_cm(shepherd)
+        origin, goal = shepherd.center, action.target.center
+        clearance = AVOID_CLEARANCE_CM * ppc
+        radius = AVOID_WAYPOINT_CM * ppc
+        obstacles = dict(self.delivered_positions)
+        # One sheep per class; never treat the active sheep as an obstacle.
+        for color, blobs in (("blue", detections.blue_sheep), ("green", detections.green_sheep)):
+            if not delivered_only and color != cls and color not in obstacles:
+                for i, blob in enumerate(blobs):
+                    obstacles[(color, i)] = blob.center
+        blocking = []
+        for key, point in obstacles.items():
+            if dist(origin, point) < clearance or self._segment_gap(origin, goal, point) < clearance:
+                blocking.append((dist(origin, point), key, point))
+            else:
+                self.avoid_side.pop(key, None)
+        if not blocking:
+            return action
+        _, key, point = min(blocking, key=lambda item: item[0])
+        # If target lies inside exclusion disk, stop rather than ram a parked sheep.
+        if dist(goal, point) < clearance and dist(origin, point) >= clearance:
+            return Action(STOP, "Avoid obstacle | target blocked", action.target, action.beacon)
+        phi = atan2(origin[1] - point[1], origin[0] - point[0])
+        if dist(origin, point) < clearance:
+            # Leave the exclusion disk radially; don't reverse blindly.
+            waypoint = (round(point[0] + radius * cos(phi)), round(point[1] + radius * sin(phi)))
+        else:
+            def candidate(side):
+                angle = phi + side * radians(35)
+                return (round(point[0] + radius * cos(angle)), round(point[1] + radius * sin(angle)))
+            if key not in self.avoid_side:
+                self.avoid_side[key] = min((-1, 1), key=lambda side: dist(candidate(side), goal))
+            waypoint = candidate(self.avoid_side[key])
+        # Don't steer into a second obstacle on the detour.
+        for other, center in obstacles.items():
+            if other != key and self._segment_gap(origin, waypoint, center) < clearance:
+                return Action(STOP, "Avoid obstacle | detour blocked", action.target, action.beacon)
+        angle = bearing(shepherd, front, waypoint)
+        target = Waypoint(waypoint)
+        if angle is None:
+            return Action(STOP, "Avoid obstacle | heading unknown", target, action.beacon)
+        if abs(angle) > 22:
+            t = TURN_SPEED
+            return Action((t, -t) if angle > 0 else (-t, t), "Avoid obstacle | turn", target, action.beacon)
+        return _steer_toward(shepherd, front, target, "Avoid obstacle | detour", action.beacon, AVOID_SPEED)
+
+    def _moving_sheep_in_way(self, detections, front):
+        """Stop for a different, undelivered sheep in the near forward corridor."""
+        shepherd = detections.shepherd
+        if shepherd is None or front is None or not getattr(detections, "shepherd_fresh", True):
+            return False
+        x, y = shepherd.center
+        dx, dy = front[0] - x, front[1] - y
+        length = sqrt(dx * dx + dy * dy)
+        if length == 0:
+            return False
+        ppc = px_per_cm(shepherd)
+        for color, blobs in (("blue", detections.blue_sheep), ("green", detections.green_sheep)):
+            if color == self.carrying_class or color in self.delivered_positions:
+                continue
+            for blob in blobs:
+                bx, by = (blob.center[0] - x) / ppc, (blob.center[1] - y) / ppc
+                along = (bx * dx + by * dy) / length
+                lateral = abs(bx * dy - by * dx) / length
+                if (sqrt(bx * bx + by * by) <= MOVING_SHEEP_CLOSE_CM
+                        or (0 <= along <= MOVING_SHEEP_AHEAD_CM and lateral <= MOVING_SHEEP_WIDTH_CM)):
+                    return True
+        return False
+
+    def _wait_for_moving_sheep(self, detections, front, now):
+        if self.state not in ("escorting", "passing"):
+            self.obstacle_wait_since = None
+            self.obstacle_clear_since = None
+            return None
+        fresh = (detections.shepherd is not None and front is not None
+                 and getattr(detections, "shepherd_fresh", True))
+        blocked = fresh and self._moving_sheep_in_way(detections, front)
+        if blocked:
+            if self.obstacle_wait_since is None:
+                self.obstacle_wait_since = now
+                self.obstacle_beacon = self._beacon()
+            self.obstacle_clear_since = None
+        if self.obstacle_wait_since is None:
+            return None
+        if not fresh or blocked:
+            self.obstacle_clear_since = None
+        elif self.obstacle_clear_since is None:
+            self.obstacle_clear_since = now
+        elif now - self.obstacle_clear_since >= MOVING_SHEEP_CLEAR_TIME:
+            paused = now - self.obstacle_wait_since
+            # Suspend deadlines, but never refresh a stale IR acknowledgement.
+            self.state_since += paused
+            for name in ("align_since", "align_ok_since", "see_wait_start"):
+                value = getattr(self, name)
+                if value is not None:
+                    setattr(self, name, value + paused)
+            if self.settle_until > self.obstacle_wait_since:
+                self.settle_until += paused
+            # A fresh sighting is required after the wait; don't claim vision during the pause.
+            self.obstacle_wait_since = None
+            self.obstacle_clear_since = None
+            return None
+        return Action(STOP, "Waiting for other sheep to pass", beacon=self.obstacle_beacon)
+
     # --- Um passo de controlo (chamado a cada frame) ------------------------------------------
     def step(self, detections, front, stop_distance=None, heard=None) -> Action:
+        now = time.monotonic()
+        action = self._wait_for_moving_sheep(detections, front, now)
+        if action is None:
+            action = self._step(detections, front, stop_distance, heard)
+        else:
+            # Keep current observations, without advancing the state machine while stopped.
+            self.heard = heard if heard is not None else {}
+            if getattr(detections, "shepherd_fresh", True):
+                carried = self._carried_blob(detections, detections.shepherd)
+                if carried:
+                    self.last_captured_time = now
+                    self.last_sheep_pos = carried[0].center
+        cls = self.carrying_class if self.state != "hunting" else self.last_target_class
+        if self.state == "hunting":
+            # A stationary capture sweep is not a request to travel to the
+            # sheep. Do not turn it into a detour around a parked obstacle.
+            stationary_capture = ("correct side, no orbit" in action.label
+                                  and sum(action.wheels) == 0)
+            if not stationary_capture:
+                action = self._avoid_obstacles(detections, front, action, cls)
+        if action.beacon != BEACON_OFF:
+            if cls is None:
+                return replace(action, beacon=BEACON_OFF)
+            if cls == "green":
+                code = action.beacon + GREEN_BEACON_OFFSET
+                label = re.sub(r"IR=(?:1|3|12)\b", f"IR={code}", action.label)
+                return replace(action, beacon=code, label=label)
+        return action
+
+    def _step(self, detections, front, stop_distance=None, heard=None) -> Action:
         now = time.monotonic()
         if self.run_start is None:
             self.run_start = now
         self.heard = heard if heard is not None else {}
         captured = self._carried_blob(detections, detections.shepherd)
 
+        # Stop on stale vision, but keep the existing handshake during a brief dropout.
+        if (detections.shepherd is None or front is None
+                or not getattr(detections, "shepherd_fresh", True)):
+            if self.pose_missing_since is None:
+                self.pose_missing_since = now
+            # During a stationary handoff, keep READY across a brief camera dropout.
+            # The wheels still stop; the sheep can continue turning through its IR blind spot.
+            grace = 3.0 if self.state == "escorting" and self.handoff_pending else POSE_GRACE
+            short_loss = now - self.pose_missing_since < grace
+            beacon = BEACON_CORRAL if self.state == "dropping" else BEACON_OFF
+            if self.state in ("escorting", "passing"):
+                beacon = self._beacon() if short_loss else BEACON_CAPTURE
+                if not short_loss:
+                    if self.state == "passing":
+                        self._enter("escorting", now)
+                    # Do not discard an in-progress arc or alignment just because
+                    # the marker blurred. Only revoke an active follow handoff.
+                    if not (self.returning or self.align_pending):
+                        self._start_return()
+            return Action(STOP, "Waiting for fresh Shepherd pose", beacon=beacon)
+        if self.pose_missing_since is not None:
+            paused = now - self.pose_missing_since
+            self.pose_missing_since = None
+            if self.state == "escorting":
+                self.last_captured_time = now
+                for name in ("align_since", "align_ok_since", "see_wait_start"):
+                    value = getattr(self, name)
+                    if value is not None:
+                        setattr(self, name, value + paused)
+                # Alignment must be confirmed again with current camera data.
+                self.align_ok_since = None
+
         if self.state == "dropping":
             action = self._drop(now)
             if action is not None:
                 return action
         if self.state == "leaving":
-            if now - self.state_since < LEAVE_DURATION:
-                return Action((LEAVE_SPEED, LEAVE_SPEED), "Leaving corral [IR=0]", beacon=BEACON_OFF)
+            # Nao andar as cegas para fora da arena depois de entregar.
             self.reset()
+            return Action(STOP, "Delivery confirmed | ready for next sheep [IR=0]", beacon=BEACON_OFF)
         if self.state == "passing":
-            return self._pass(detections, captured, now)
+            return self._pass(detections, captured, now, front)
 
         shepherd = detections.shepherd
         if shepherd is None:
@@ -426,14 +947,20 @@ class ShepherdController:
         ppc = px_per_cm(shepherd)
 
         if self.state == "hunting":
-            cls = (self._heard_class(ACK_CAPTURED, now, prefer=self.last_target_class)
-                   or self._heard_class(ACK_SEEING, now, prefer=self.last_target_class))
-            if cls is not None:
+            cls = self.last_target_class
+            k = CLASS_CODE.get(cls)
+            nearby = (detections.blue_sheep if cls == "blue" else detections.green_sheep)
+            corral = detections.blue_corral if cls == "blue" else detections.green_corral
+            acknowledged = (k is not None and self.capture_requested_at is not None
+                            and self.heard.get(ACK_CAPTURED + k, -1e9) >= self.capture_requested_at
+                            and self._heard_recently(ACK_CAPTURED + k, now, ACK_FRESH))
+            if (acknowledged and corral is not None and any(
+                    MIN_SHEEP_GAP_CM * ppc <= dist(s.center, shepherd.center) <= CAPTURE_IR_CM * ppc
+                    for s in nearby)):
                 print(f"   ovelha {cls} confirmou por IR: capturada", flush=True)
                 self.carrying_class = cls
                 self.last_captured_time = now
-                self.returning = True   # primeiro chega-se a ela
-                self.staged = False
+                self._start_return()  # primeiro chega-se a ela
                 self._enter("escorting", now)
                 captured = self._carried_blob(detections, shepherd)
 
@@ -452,27 +979,47 @@ class ShepherdController:
 
     def _drop(self, now):
         elapsed = now - self.state_since
-        delivered = self._heard_recently(ACK_DELIVERED + self._k(), now, 1.0)
-        if delivered and elapsed >= 1.0:
-            print(f"   ovelha {self.carrying_class} confirmou: entregue", flush=True)
-        elif elapsed < DROP_DURATION:
+        reply_time = self.heard.get(ACK_DELIVERED + self._k(), -1e9)
+        delivered = (reply_time > self.state_since and now - reply_time <= ACK_FRESH)
+        if delivered:
+            self.deliveries += 1
+            if self.carrying_class is not None and self.last_sheep_pos is not None:
+                self.delivered_positions[self.carrying_class] = self.last_sheep_pos
+            since_capture = now - (self.first_capture if self.first_capture is not None else now)
+            since_start = now - (self.run_start if self.run_start is not None else now)
+            print(f"*** ENTREGA CONFIRMADA #{self.deliveries} ({self.carrying_class}): "
+                  f"{since_capture:.1f} s desde captura | {since_start:.1f} s desde inicio ***", flush=True)
+            self.first_capture = None
+            self._enter("leaving", now)
+            return None
+        if elapsed < DROP_DURATION:
             return Action(STOP, f"Dropping {self.carrying_class} [IR=12]", beacon=BEACON_CORRAL)
-        elif elapsed < DROP_MAX:
+        if elapsed < DROP_MAX:
             return Action((DROP_SWEEP_SPEED, -DROP_SWEEP_SPEED),
                           f"Dropping {self.carrying_class} | sweeping IR=12", beacon=BEACON_CORRAL)
-        self._enter("leaving", now)
-        return None
+        # Por seguranca, nao declarar uma entrega nem abandonar o curral sem ACK.
+        # A ovelha pode ainda responder (receptor mal orientado). R permite recuperar.
+        return Action(STOP, f"DELIVERY UNCONFIRMED {self.carrying_class} | press R to retry [IR=12]",
+                      beacon=BEACON_CORRAL)
 
-    def _pass(self, detections, captured, now):
+    def _passing_path_clear(self, shepherd, front, ppc):
+        if front is None:
+            return False
+        x, y = shepherd.center
+        dx, dy = front[0]-x, front[1]-y
+        length = sqrt(dx*dx+dy*dy)
+        if length == 0:
+            return False
+        goal = (x+dx/length*22*ppc, y+dy/length*22*ppc)
+        return self._parked_path_clear((x,y), goal, ppc)
+
+    def _pass(self, detections, captured, now, front=None):
         corral = self._corral(detections)
         if captured:
             self.last_captured_time = now
             self.last_sheep_pos = min(captured, key=lambda c: dist(c.center, corral.center) if corral else 0).center
         sheep_inside = corral is not None and any(dist(c.center, corral.center) <= self.corral_zone
                                                   for c in captured)
-        if not captured and corral is not None and self.last_sheep_pos is not None:
-            # em cima do papel do curral a camara deixa de a ver: se desapareceu mesmo ao pe, esta la
-            sheep_inside = dist(self.last_sheep_pos, corral.center) <= 1.8 * self.corral_zone
         if sheep_inside:
             self._enter("dropping", now)
             return Action(STOP, f"Dropping {self.carrying_class} (sheep inside) [IR=12]",
@@ -481,9 +1028,24 @@ class ShepherdController:
         fell_behind = shepherd is not None and captured and min(
             dist(c.center, shepherd.center) for c in captured) > RETURN_CM * px_per_cm(shepherd)
         if fell_behind or now - self.state_since >= PASS_TIMEOUT:
-            self._enter("escorting", now)   # a escolta vai busca-la
-            return Action(STOP, f"Escort {self.carrying_class} | sheep did not arrive [IR=3]",
+            self._enter("escorting", now)
+            self._start_return()
+            return Action(STOP, f"Escort {self.carrying_class} | sheep did not arrive [IR=1]",
+                          corral, beacon=BEACON_CAPTURE)
+        if captured and shepherd is not None:
+            self._gap_cm = dist(captured[0].center, shepherd.center) / px_per_cm(shepherd)
+            guard = self._distance_guard(captured[0], now)
+            if guard is not None:
+                if self.returning:
+                    self._enter("escorting", now)
+                return guard
+        if not captured or corral is None or not self._sheep_sees_me(now):
+            return Action(STOP, f"Passing {self.carrying_class} | waiting for sheep [IR=3]",
                           corral, beacon=BEACON_ESCORT)
+        if front is not None and shepherd is not None and not self._passing_path_clear(
+                shepherd, front, px_per_cm(shepherd)):
+            self._enter("escorting", now)
+            return Action(STOP, "Passing | parked sheep blocks path; replan", corral, BEACON_ESCORT)
         return Action((ESCORT_SPEED, ESCORT_SPEED), f"Passing {self.carrying_class} corral [IR=3]",
                       corral, beacon=BEACON_ESCORT)
 
@@ -491,52 +1053,77 @@ class ShepherdController:
         cls = self.carrying_class
         corral = self._corral(detections)
         if corral is None:
-            return Action(STOP, f"Escort {cls} | Corral ArUco missing", beacon=BEACON_ESCORT)
+            return Action(STOP, f"Escort {cls} | Corral ArUco missing", beacon=self._beacon())
         inside_zone = max(SHEEP_INSIDE_CM * ppc, 0.75 * max(corral.box[2:]))
 
         sheep = min(captured, key=lambda c: dist(c.center, shepherd.center), default=None)
         if sheep is None:
-            if (self.last_sheep_pos is not None and not self.returning and not self.align_pending
-                    and dist(self.last_sheep_pos, corral.center) <= 1.3 * inside_zone):
-                # desapareceu em cima do papel do curral (a camara apaga o papel): ja esta la dentro
-                self.corral_zone = inside_zone
-                self._enter("dropping", now)
-                return Action(STOP, f"Dropping {cls} (on corral paper) [IR=12]", corral, beacon=BEACON_CORRAL)
             # nunca vai para o curral as cegas: espera
             return Action(STOP, f"Escort {cls} | can't see sheep [IR={self._beacon()}]", beacon=self._beacon())
         self.last_sheep_pos = sheep.center
 
-        # 1) Chegar-se a ela pelo lado do curral (IR=1, ela parada)
-        gap = dist(sheep.center, shepherd.center)
-        self._gap_cm = gap / ppc
+        # 1) Position while sheep is translation-locked (capture beacon).
+        self._gap_cm = dist(sheep.center, shepherd.center) / ppc
         offset = self._corral_side_offset(shepherd, sheep, corral)
-        if abs(offset) <= STAGE_ANGLE:
-            self.staged = True
-        elif abs(offset) > STAGE_ANGLE + 20:
-            self.staged = False
-        if gap > RETURN_CM * ppc:
-            self.returning = True
-        elif gap < RESUME_CM * ppc and self.returning and self.staged:
+        if self.returning:
+            anchor = self._stable_stage_target(sheep, ppc)
+            offset = self._corral_side_offset(shepherd, anchor, corral)
+            correct_side = self._lead_position(shepherd, anchor, corral, ppc)
+            if self.staged and abs(offset) <= STAGE_ANGLE + 10:
+                correct_side = True
+            # Finish the current short arc rather than switching goals every frame.
+            if self.stage_waypoint is not None:
+                goal = self.stage_waypoint.center
+                if (dist(shepherd.center, goal) <= STAGE_REACHED_CM * ppc
+                        or not self._stage_path_clear(shepherd, sheep, goal, ppc)
+                        or correct_side):
+                    self.stage_waypoint = None
+                    self.stage_pivoting = False
+                    self.stage_turn_sign = 0
+            self.staged = correct_side
+            desired_gap = self._handoff_gap_goal()
+            if not self.staged:
+                if self.stage_waypoint is None:
+                    self.stage_waypoint = self._stage_waypoint(shepherd, anchor, offset, ppc, observed=sheep)
+                if (self.stage_waypoint is None or not self._stage_path_clear(
+                        shepherd, sheep, self.stage_waypoint.center, ppc)):
+                    self.stage_waypoint = None
+                    return Action(STOP, f"Escort {cls} | safe arc blocked", sheep, BEACON_CAPTURE)
+                return self._stage_drive(shepherd, front, self.stage_waypoint, ppc,
+                                         f"Escort {cls} | stable short arc [IR=1]", STAGE_SPEED)
+            self.stage_side = 0
+            self.stage_radius = STAGE_RADIUS_CM
+            if (self._gap_cm > desired_gap + HANDOFF_APPROACH_TOL_CM
+                    or self._gap_cm < STAGE_SAFE_GAP_CM):
+                action = self._handoff_approach(shepherd, front, sheep, ppc, desired_gap)
+                if action is not None:
+                    return action
             self.returning = False
             self.align_pending = True
-        if not self.returning and now < self.settle_until:
-            return Action(STOP, f"Escort {cls} | letting sheep catch up [IR=3]", sheep, beacon=BEACON_ESCORT)
-        if self.returning and not self.staged:
-            return _steer_toward(shepherd, front, self._stage_waypoint(shepherd, sheep, offset, ppc),
-                                 f"Escort {cls} | to corral side of sheep [IR=1]",
-                                 BEACON_CAPTURE, STAGE_SPEED, ESCORT_TURN_SPEED)
-        if self.returning:
-            return _steer_toward(shepherd, front, sheep, f"Escort {cls} | back to sheep [IR=1]",
-                                 BEACON_CAPTURE, CREEP_SPEED, ESCORT_TURN_SPEED)
-
-        # 2) Virar-lhe a traseira
+            self.stage_waypoint = None
+            self.stage_pivoting = False
+            self.stage_turn_sign = 0
         if self.align_pending:
+            if self._gap_cm > HANDOFF_MAX_CM + HANDOFF_APPROACH_TOL_CM:
+                self._start_return()
+                return Action(STOP, f"Escort {cls} | close gap before handshake [IR=1]", sheep, BEACON_CAPTURE)
             action = self._align_back(detections, shepherd, front, sheep, corral, now)
             if action is not None:
                 return action
+            # Explicitly send escort request with zero motion. Wait for a new ACK.
+            return Action(STOP, f"Escort {cls} | READY: follow when aligned [IR=3]", sheep, BEACON_ESCORT)
+        handoff = self._wait_for_handoff(sheep, now)
+        if handoff is not None:
+            return handoff
+        guard = self._distance_guard(sheep, now)
+        if guard is not None:
+            return guard
+        if now < self.settle_until:
+            return Action(STOP, f"Escort {cls} | letting sheep catch up [IR=3]", sheep, BEACON_ESCORT)
 
         # 3) Ja no curral? larga. Perto e virado para ele? atravessa.
-        if dist(sheep.center, corral.center) <= inside_zone:
+        if (dist(sheep.center, corral.center) <= inside_zone
+                and self._sheep_sees_me(now)):
             self.corral_zone = inside_zone
             self._enter("dropping", now)
             return Action(STOP, f"Dropping {cls} (already inside) [IR=12]", corral, beacon=BEACON_CORRAL)
@@ -545,29 +1132,89 @@ class ShepherdController:
         angle_to_corral = bearing(shepherd, front, corral.center)
         sheep_behind = abs(bearing(shepherd, front, sheep.center) or 0) >= 90
         if (dist(shepherd.center, corral.center) <= corral_radius and angle_to_corral is not None
-                and abs(angle_to_corral) <= PASS_ALIGN_ANGLE and sheep_behind):
+                and abs(angle_to_corral) <= PASS_ALIGN_ANGLE and sheep_behind
+                and self._sheep_sees_me(now)
+                and self._passing_path_clear(shepherd, front, ppc)):
             self.corral_zone = PASS_INSIDE_CM * ppc
             self._enter("passing", now)
             return Action((ESCORT_SPEED, ESCORT_SPEED), f"Passing {cls} corral [IR=3]", corral, beacon=BEACON_ESCORT)
 
-        # 4) Para o curral (so com ela a ve-lo)
-        return self._escort_move(self._escort_step(shepherd, front, corral, ppc), now)
+        # 4) Plan around parked sheep, using the same follower-safe step controller.
+        # Never use the hunting detour directly while the sheep is following.
+        plan = self._avoid_obstacles(detections, front,
+                Action((ESCORT_SPEED, ESCORT_SPEED), "Escort plan", corral, BEACON_ESCORT),
+                cls, delivered_only=True)
+        if plan.wheels == STOP:
+            return self._escort_move(plan, now)
+        target = plan.target
+        # A committed straight segment must not run into a newly selected obstacle.
+        if target is not corral:
+            self.segment_from = None
+        return self._escort_move(self._escort_step(shepherd, front, target, ppc), now)
+
+    def _capture_in_place(self, shepherd, front, sheep, ppc, now):
+        """Keep the correct lead position while trying to establish IR capture."""
+        elapsed = now - self.in_range_since
+        angle = bearing(shepherd, front, sheep.center)
+        label = f"Capture {self.last_target_class} | correct side, no orbit [IR=1]"
+        if angle is None:
+            return Action(STOP, label, sheep, BEACON_CAPTURE)
+        # If still unanswered, close the gap a little without orbiting.
+        # Keep the existing collision guard and check the parked obstacles.
+        gap = dist(shepherd.center, sheep.center) / ppc
+        if elapsed >= 2 * ORBIT_AFTER and gap > RESUME_CM + STAGE_GAP_DEADBAND_CM:
+            sx, sy = sheep.center
+            a = atan2(shepherd.center[1] - sy, shepherd.center[0] - sx)
+            goal = (round(sx + RESUME_CM * ppc * cos(a)),
+                    round(sy + RESUME_CM * ppc * sin(a)))
+            if self._parked_path_clear(shepherd.center, goal, ppc):
+                return _steer_toward(shepherd, front, Waypoint(goal),
+                                     label + " | close gap", BEACON_CAPTURE, 65)
+        # Rotate in place to point the rear IR sensors at the sheep. If
+        # needed, sweep around that bearing; do not drive a circle.
+        sweep = (0, 25, -25)[int(elapsed / 2.0) % 3]
+        error = (angle - (180 + sweep) + 180) % 360 - 180
+        if abs(error) <= 12:
+            return Action(STOP, label + " | waiting for ACK", sheep, BEACON_CAPTURE)
+        turn = ALIGN_MIN_TURN
+        wheels = (turn, -turn) if error > 0 else (-turn, turn)
+        return Action(wheels, label + " | IR sweep", sheep, BEACON_CAPTURE)
 
     def _hunt(self, detections, shepherd, front, captured, ppc, stop_distance, now):
         candidates = ([("blue", s) for s in detections.blue_sheep]
                       + [("green", s) for s in detections.green_sheep])
-        corrals = [c for c in (detections.blue_corral, detections.green_corral) if c is not None]
-        candidates = [(k, s) for k, s in candidates
-                      if all(dist(s.center, c.center) > DELIVERED_IGNORE_CM * ppc for c in corrals)
+        # Uma ovelha ainda iluminada nao foi entregue; nao excluir as que estao
+        # perto de um curral (incluindo o curral errado). So procurar classes com destino conhecido.
+        corrals = {"blue": detections.blue_corral, "green": detections.green_corral}
+        candidates = [(k, s) for k, s in candidates if corrals[k] is not None
+                      and k not in self.delivered_positions
                       and dist(s.center, shepherd.center) >= MIN_SHEEP_GAP_CM * ppc]
         if not candidates:
-            return Action(STOP, "No sheep visible [IR=1]", beacon=BEACON_CAPTURE)
+            self.last_target_class = None
+            self.capture_requested_at = None
+            self.in_range_since = None
+            self.orbiting = False
+            return Action(STOP, "No sheep with visible destination [IR=0]", beacon=BEACON_OFF)
 
+        locked = [item for item in candidates if item[0] == self.last_target_class]
+        if self.capture_requested_at is not None and locked:
+            candidates = locked
         target_class, target = min(candidates, key=lambda item: dist(shepherd.center, item[1].center))
+        if target_class != self.last_target_class:
+            self.capture_requested_at = None
+            self.in_range_since = None
+            self.orbiting = False
+            self.stage_side = 0
+            self.stage_radius = STAGE_RADIUS_CM
         self.last_target_class = target_class
         distance = dist(shepherd.center, target.center)
         capture_range = stop_distance if stop_distance is not None else CAPTURE_RANGE_CM * ppc
-        far_beacon = BEACON_CAPTURE if captured or distance <= CAPTURE_IR_CM * ppc else BEACON_OFF
+        far_beacon = BEACON_CAPTURE if distance <= CAPTURE_IR_CM * ppc else BEACON_OFF
+        if far_beacon == BEACON_CAPTURE:
+            if self.capture_requested_at is None:
+                self.capture_requested_at = now
+        else:
+            self.capture_requested_at = None
 
         # Encostado sem captura (de lado, onde ela nao tem sensores): espera; se nao resultar, orbita
         # (o relogio so recomeca quando ela se afasta a serio: a 20 cm a distancia oscila e antes
@@ -580,18 +1227,28 @@ class ShepherdController:
         if distance > capture_range:
             self.in_range_since = None
             self.orbiting = False
-        if self.orbiting:
-            ox, oy = target.center
-            phi = atan2(shepherd.center[1] - oy, shepherd.center[0] - ox) + radians(ORBIT_STEP_DEG)
-            r = CONTACT_CM * ppc * 1.1
-            point = Waypoint((round(ox + r * cos(phi)), round(oy + r * sin(phi))))
+        corral = corrals[target_class]
+        correct_side = self._lead_position(shepherd, target, corral, ppc)
+        if correct_side:
+            self.orbiting = False
+            self.stage_side = 0
+            self.stage_radius = STAGE_RADIUS_CM
+            if distance <= CONTACT_CM * ppc and self.in_range_since is not None:
+                if now - self.in_range_since >= ORBIT_AFTER:
+                    return self._capture_in_place(shepherd, front, target, ppc, now)
+        elif self.orbiting:
+            offset = self._corral_side_offset(shepherd, target, corral)
+            point = self._stage_waypoint(shepherd, target, offset, ppc)
+            if point is None:
+                return Action(STOP, f"Capture {target_class} | safe arc blocked [IR=1]",
+                              target, BEACON_CAPTURE)
             return _steer_toward(shepherd, front, point, f"Orbit {target_class} [IR=1]",
                                  BEACON_CAPTURE, CREEP_SPEED)
         if distance <= CONTACT_CM * ppc:
             return Action(STOP, f"In range ({target_class}) [IR=1]", target, beacon=BEACON_CAPTURE)
         if distance <= capture_range:
-            return _steer_toward(shepherd, front, target, f"Approach {target_class} [IR=1]",
-                                 BEACON_CAPTURE, CREEP_SPEED)
+            return _steer_toward(shepherd, front, target, f"Approach {target_class} [IR={far_beacon}]",
+                                 far_beacon, CREEP_SPEED)
         return _steer_toward(shepherd, front, target, f"Hunt {target_class} [IR={far_beacon}]", far_beacon)
 
 
@@ -607,6 +1264,10 @@ def make_ack_listener(heard):
         if state["code"] is None or ("ack" not in variables and "ack_count" not in variables):
             return
         code = state["code"]
+        if code not in {base + k for base in (ACK_CAPTURED, ACK_SEEING, ACK_DELIVERED,
+                                             ACK_LOST, ACK_SEARCHING, ACK_TOO_FAR)
+                        for k in CLASS_CODE.values()}:
+            return
         heard[code] = time.monotonic()
         if code >= ACK_CAPTURED and code != state["printed"]:
             print(f"   <- pastor ouviu a ovelha: codigo {code}", flush=True)
@@ -671,9 +1332,13 @@ def connect_robot(robot_id=None, host=TDM_HOST, port=TDM_PORT):
                 node_ok = False
                 raise RuntimeError(f"Thymio rejected wheel speeds {wheels}: {error}")
 
+        last_beacon = None
+
         def send_beacon(code):
-            nonlocal node_ok
-            print(f"-> IR beacon = {code}", flush=True)
+            nonlocal node_ok, last_beacon
+            if code != last_beacon:
+                print(f"-> IR beacon = {code}", flush=True)
+                last_beacon = code
             error = client.aw(node.send_events({"beacon": [code]}))
             if error is not None:
                 node_ok = False
@@ -717,6 +1382,7 @@ def connect_robot(robot_id=None, host=TDM_HOST, port=TDM_PORT):
                 if node_ok:
                     try:
                         send_wheels(STOP)
+                        send_beacon(BEACON_OFF)
                     except RuntimeError:
                         pass
                     client.aw(node.stop())
