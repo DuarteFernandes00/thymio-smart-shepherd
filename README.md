@@ -3,17 +3,18 @@
 **Members:** Duarte Fernandes (55327), Kaisheng Li (60284), Jiayi Li (62244)
 
 **Team contributions:** this was a group effort by all three members. The design, coding,
-debugging and physical testing were done together, often on shared sessions and on
-different computers; the commits appear under one account only because the code was
-pushed from that machine.
+debugging and physical testing were done together. The other two members (GitHub: afumaster,
+noobbing002) are collaborators on this repository and worked on their own computers, pulling
+the code or downloading it as a zip; their changes reached the repository through this account,
+which is why most commits appear under one name.
 
 A shepherd Thymio, driven by a PC with an overhead phone camera, captures free-roaming
 "sheep" Thymios and escorts each one to the corral of its colour (blue sheep to the blue
 corral, green sheep to the green corral). Shepherd and sheep talk over the Thymio's
 infrared proximity communication; each sheep reports its own class in every reply.
 
-- Report: _link to be added_
-- Demonstration video: (https://drive.google.com/file/d/1f-v0GD-8rpeoUAFFnMCHMrwYSETbOvc8/view?usp=sharing)
+- Report: [Final report (PDF)](https://drive.google.com/file/d/1bZIfFI6dHfmtXVFoFy4Bu_-EzDg6BmF7/view?usp=sharing)
+- Demonstration video: [Google Drive](https://drive.google.com/file/d/1f-v0GD-8rpeoUAFFnMCHMrwYSETbOvc8/view?usp=sharing)
 
 ## Repository structure
 
