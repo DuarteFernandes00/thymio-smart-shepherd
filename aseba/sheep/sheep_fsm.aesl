@@ -1,5 +1,5 @@
 # ==============================================================================
-# THYMIO II - MAQUINA DE ESTADOS DA OVELHA (v16)
+# THYMIO II - MAQUINA DE ESTADOS DA OVELHA (v19)
 # Estado 0 = PERDIDA | 1 = SEGUIR O PASTOR | 2 = NO CURRAL (topo apagado, anel aceso)
 # Recebe: 1 -> capturada / FICA PARADA | 3 -> procura o pastor e segue-o | 12 (3x seguidas) -> entregue
 # Envia (so durante ~1-4 s quando algo muda; no resto do tempo fica calada, tx = 0):
@@ -22,6 +22,12 @@
 #      So quando ouve 3 e que roda a procura dele, diz "vejo-te" (30) e o segue.
 # v16: depois do "procura-me" (3), se o sinal do pastor esta centrado a frente mas ainda nao
 #      o ve, chega-se devagar a ele (o pastor ja nao recua para ela: tapava-lhe a rotacao).
+# v17: depois do "procura-me" (3), se passar 3 s sem o ver, RODA SEMPRE no sitio (no ultimo
+#      sentido) ate o ver - nunca fica parada a espera (o IR de lado/eco nao chegava para virar).
+# v18: PARADA (pastor a dar-lhe a volta) aguenta 18 s sem o ouvir e NAO roda: ele pode estar ao
+#      lado dela, onde ela nao tem sensores.
+# v19: parada mas sem o ouvir ha 3 s (ele esta do lado dela, onde nao ha sensores): RODA no sitio
+#      (sem andar) ate o voltar a ouvir. Na v18 ficava quieta e, de lado, nunca recebia o "procura-me".
 # v6: LEDs que confundem a camara desligados (sensores + temperatura), passeio mais
 #     lento e com mais curvas, segue o pastor tambem quando ele esta mais longe
 #     (vira para o lado de onde chega o sinal IR).
@@ -62,11 +68,14 @@ var OBSTACLE = 2000
 var TARGET_DIST = 2600        # Distancia ideal ao Pastor (~8 cm)
 var DETECT_MIN = 120          # Soma minima dos reflexos frontais para "pastor perto"
 var TIMEOUT_TICKS = 60        # 60 ciclos a 10Hz = 6 segundos sem ouvir o Pastor
+var FROZEN_TIMEOUT_TICKS = 150  # v18: parada, desiste so ao fim de 3 + 15 s sem o ouvir
 var IR_FRESH_TICKS = 30       # ~3s desde o ultimo sinal IR (tx=1 ou tx=3)
 var WALK_SPEED = 60           # Velocidade do passeio (estado 0)
 var NEAR_MIN = 700           # Reflexo frontal acima disto = pastor mesmo a frente (perto)
 var FOLLOW_MAX = 150          # Velocidade maxima a seguir o pastor
 var TURN_TO_IR = 100           # Rotacao no sitio para o lado de onde vem o sinal IR
+var SEARCH_TURN = 80          # v17: 3 s sem ver o pastor (depois do 3): roda a esta velocidade ate o ver
+var search_dir = 1            # sentido da ultima rotacao (1 = direita, -1 = esquerda)
 var CREEP_TO_IR = 50          # Sinal centrado a frente mas ainda nao o ve: aproxima-se a esta velocidade
 
 state = 0
@@ -279,36 +288,43 @@ onevent prox
                 speed = (TARGET_DIST - near) / 10
                 if speed > FOLLOW_MAX then speed = FOLLOW_MAX end
                 if speed < 40 then speed = 40 end
-            elseif front_ir > 0 then
-                # So o ouve (ainda nao o ve): roda no sitio para o lado do sinal;
-                # se o sinal ja esta centrado (diferenca < 1/5 do total), chega-se devagar
+            else
+                # Ainda nao o ve. diff > 0: sinal mais a esquerda | diff < 0: mais a direita
                 speed = 0
                 steer = 0
                 diff = (sh_int[0] + sh_int[1]) - (sh_int[3] + sh_int[4])
-                if diff > front_ir / 5 then
-                    steer = -TURN_TO_IR
-                elseif diff < -front_ir / 5 then
-                    steer = TURN_TO_IR
-                else
+                if front_ir > 0 and diff <= front_ir / 5 and diff >= -front_ir / 5 then
+                    # Sinal centrado a frente: chega-se devagar (esta longe demais para o ver)
                     speed = CREEP_TO_IR
-                end
-            elseif back_ir > 0 then
-                # Pastor atras: roda devagar para ele
-                speed = 0
-                if sh_int[5] > sh_int[6] then
-                    steer = -TURN_TO_IR
+                elseif unsee_ticks >= 30 then
+                    # v17: 3 s sem o ver: roda sempre no mesmo sentido ate o apanhar a frente
+                    steer = SEARCH_TURN * search_dir
+                elseif front_ir > 0 then
+                    # So o ouve: roda no sitio para o lado do sinal
+                    if diff > 0 then search_dir = -1 else search_dir = 1 end
+                    steer = TURN_TO_IR * search_dir
+                elseif back_ir > 0 then
+                    # Pastor atras: roda para o lado dele
+                    if sh_int[5] > sh_int[6] then search_dir = -1 else search_dir = 1 end
+                    steer = TURN_TO_IR * search_dir
                 else
-                    steer = TURN_TO_IR
+                    # Nao sabe de que lado esta: roda para o ultimo lado
+                    steer = SEARCH_TURN * search_dir
                 end
-            else
-                # Ouviu-o ha pouco mas agora nao o ve (ex.: pastor a rodar, de lado): ESPERA quieta
-                speed = 0
-                steer = 0
             end
             motor.left.target = speed + steer
             motor.right.target = speed - steer
           end
 
+        elseif follow_ok == 0 then
+            # Capturada mas sem o ouvir (ele esta de lado): roda no sitio, SEM andar, ate o ouvir.
+            # A posicao dela nao muda, por isso nao estraga a volta que ele lhe esta a dar.
+            motor.left.target = SEARCH_TURN * search_dir
+            motor.right.target = -SEARCH_TURN * search_dir
+            lost_ticks = lost_ticks + 1
+            if lost_ticks >= FROZEN_TIMEOUT_TICKS then
+                callsub become_lost
+            end
         else
             lost_ticks = lost_ticks + 1
             if lost_ticks >= TIMEOUT_TICKS then

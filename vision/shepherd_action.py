@@ -38,15 +38,32 @@ SEE_WAIT_MAX = 10.0        # escolta: espera ate isto que a ovelha diga "vejo-te
 # v15: antes de levar a ovelha, o pastor poe-se do lado do CURRAL dela (entre ela e o curral).
 #      Assim, ao rodar 180 graus, fica virado para o curral com ela mesmo atras -> nao ha
 #      rodagens grandes com ela a reboque (era isso que a deixava de lado).
-STAGE_ON_CORRAL_SIDE = True  # False = nao da a volta a ovelha (chega-se a ela pelo lado onde esta)
+STAGE_ON_CORRAL_SIDE = True  # v24: com ela PARADA (IR=1), da-lhe a volta ate ficar entre ela e o curral,
+                             # vira-lhe a traseira, ela procura-o e depois e quase a direito ate ao curral.
+                             # False = vira-lhe logo a traseira onde estiver (v19-v23)
 STAGE_ANGLE = 20           # "do lado do curral": dentro deste cone (visto da ovelha, em graus)
 STAGE_RADIUS_CM = 22       # contorna a ovelha a esta distancia (centro a centro)
 STAGE_STEP_DEG = 50        # quanto avanca a volta de cada vez
 STAGE_SPEED = 130
+# v19: captura de qualquer lado, roda no sitio para lhe dar a traseira, combina (1 -> 3 -> 30) e
+#      depois vai para o curral so em CURVAS SUAVES (nunca roda no sitio com ela a reboque).
+ESCORT_SMOOTH_TURNS = True
+# v23: curvas grandes em PASSOS: roda no maximo STEP_TURN_DEG no sitio, espera o "vejo-te" (30) e anda
+#      STEP_SEGMENT_CM a direito (ela volta a ficar atras dele) antes do passo seguinte. Ela so tem de
+#      seguir a direito, que e o que corre bem. Curvas pequenas (< STEP_TURN_ANGLE) continuam suaves.
+STEP_TURNS = True
+STEP_TURN_ANGLE = 40
+STEP_TURN_DEG = 30
+STEP_SEGMENT_CM = 8
+ESCORT_MAX_DIFF = 25       # diferenca maxima entre rodas na escolta (curva de ~23 cm de raio a 120; era 40 ~14 cm)
 ALIGN_AWAY_ANGLE = 15      # depois de chegar a ela: roda ate ela ficar mesmo atras (+-20 graus)
 # v16: combinacao com a ovelha (v15). IR=1 -> "fica parada". IR=3 -> "procura-me e segue-me".
 #      O pastor emite 1 enquanto se posiciona e lhe vira a traseira; so depois passa a 3 e
 #      NUNCA arranca sem ouvir um "vejo-te" (30) novo. Se ela nao responder, repete o processo.
+ALIGN_BIAS_DEG = 30        # v21: ao dar-lhe a traseira, ja fica ate 30 graus virado para o curral
+ALIGN_MAX_TURN = 80        # 8 Dez: mais devagar (a rodar depressa o ArUco fica tremido)
+ALIGN_SETTLE = 0.6         # 8 Dez: so da o alinhamento por feito depois de PARADO e confirmado na camara
+ALIGN_MIN_TURN = 45        # v20: abranda ao chegar ao angulo certo (a camara tem atraso e ele passava do ponto)
 FREEZE_MIN = 1.0           # emite 1 pelo menos isto antes de passar a 3 (ela tem de o receber)
 CARRIED_MAX_CM = 45        # a ovelha levada e o blob da cor dela mais perto do pastor, ate esta distancia
 
@@ -68,12 +85,15 @@ RETURN_CM = 30             # Escolta: ovelha mais longe do que isto -> pastor VO
 RESUME_CM = 19             # ...e so (re)comeca a escolta quando ela esta a menos disto (ela ja o ve)
 CORRAL_RADIUS_CM = 10      # Zona do curral (a volta do centro do ArUco do curral)
 PASS_INSIDE_CM = 10        # Ao atravessar: so larga quando a ovelha chega a menos disto (mais fundo)
+MIN_SHEEP_GAP_CM = 11      # 8 Dez: dois Thymios nao tem os centros a menos disto: mancha mais perto e o
+                           # proprio pastor (carapaca azulada de dia), nunca uma ovelha
+DELIVERED_IGNORE_CM = 20   # a cacar, ignora ovelhas a menos disto de um curral (ja entregues)
 SHEEP_INSIDE_CM = 14       # Ovelha conta como "dentro" a menos disto do centro do curral
 DETOUR_CM = 13             # Desvio lateral para contornar a ovelha
 
 FORWARD_SPEED = 210
 CREEP_SPEED = 70
-ESCORT_SPEED = 120         # Bem abaixo do maximo da ovelha (190)
+ESCORT_SPEED = 100         # v24: era 120; mais devagar para ela ir mais colada
 TURN_SPEED = 95
 ESCORT_TURN_SPEED = 110    # Roda depressa q.b. para a ovelha nao ficar muito tempo sem o ver de lado
 LEAVE_SPEED = 160
@@ -82,7 +102,8 @@ ESCORT_PIVOT_ANGLE = 50    # Na escolta: so roda no sitio acima disto; ajustes m
                            # (era 35: depois de se alinhar ainda rodava no sitio e baralhava a ovelha)
 STEER_GAIN = 2.0           # Diferenca entre rodas por grau de erro
 PASS_ALIGN_ANGLE = 40      # So atravessa o curral se estiver virado para ele (graus)
-ORBIT_AFTER = 2.0          # Segundos "In range" sem captura -> dá a volta a ovelha
+ORBIT_AFTER = 4.0          # v21: encostado sem captura, ESPERA parado (ela passa-lhe a frente e ele
+                           # volta a ir atras dela, ja por tras). So da a volta se ao fim disto ela nao se mexeu
 ORBIT_STEP_DEG = 40        # Quanto avanca a volta de cada vez
 BLOCK_ANGLE = 45           # Ovelha "no caminho" do curral se estiver dentro deste cone
 CAPTURE_CONFIRM_FRAMES = 3
@@ -229,8 +250,13 @@ class ShepherdController:
         self.see_wait_start: float | None = None
         self.pivot_started = -1e9
         self.staged = False
+        self.last_sheep_pos = None   # ultima posicao vista da ovelha levada (em cima do papel deixa de se ver)
+        self.arc_sign = 0
+        self.step_heading0 = None   # rumo no inicio do passo de rotacao
+        self.segment_from = None    # posicao no inicio do troco a direito
         self.align_pending = False
         self.align_since: float | None = None
+        self.align_ok_since: float | None = None
         self.follow_since = -1e9   # quando passou a emitir 3 ("procura-me"), ja de costas para ela
 
     def _sheep_sees_me(self):
@@ -260,10 +286,57 @@ class ShepherdController:
         r = STAGE_RADIUS_CM * ppc
         return Waypoint((round(ox + r * cos(a + step)), round(oy + r * sin(a + step))))
 
+    def _escort_arc(self, shepherd, front, target):
+        """Escolta em curva suave para o alvo: nunca roda no sitio (ela vem atras como um atrelado)."""
+        angle = bearing(shepherd, front, target.center)
+        if angle is None:
+            return Action(STOP, f"Escort {self.carrying_class} | heading unknown", target, beacon=BEACON_ESCORT)
+        if abs(angle) > 150 and self.arc_sign:
+            angle = self.arc_sign * abs(angle)   # alvo mesmo atras: mantem o lado da curva (nao hesita)
+        self.arc_sign = 1 if angle > 0 else -1
+        diff = max(-ESCORT_MAX_DIFF, min(ESCORT_MAX_DIFF, round(STEER_GAIN * angle / 10) * 10))
+        return Action((ESCORT_SPEED + diff, ESCORT_SPEED - diff),
+                      f"Escort {self.carrying_class} | Forward {angle:+.0f}deg", target, beacon=BEACON_ESCORT)
+
+    def _escort_step(self, shepherd, front, target, ppc):
+        """Curva grande = passos (rodar <= STEP_TURN_DEG, depois STEP_SEGMENT_CM a direito)."""
+        cls = self.carrying_class
+        straight = Action((ESCORT_SPEED, ESCORT_SPEED), f"Escort {cls} | step: straight [IR=3]",
+                          target, beacon=BEACON_ESCORT)
+        if self.segment_from is not None:
+            if dist(shepherd.center, self.segment_from) < STEP_SEGMENT_CM * ppc:
+                return straight
+            self.segment_from = None
+        angle = bearing(shepherd, front, target.center)
+        if angle is None or abs(angle) <= STEP_TURN_ANGLE:
+            self.step_heading0 = None
+            return self._escort_arc(shepherd, front, target)
+        if abs(angle) > 150 and self.arc_sign:
+            angle = self.arc_sign * abs(angle)       # curral mesmo atras: nao muda de lado
+        self.arc_sign = 1 if angle > 0 else -1
+        heading = atan2(front[1] - shepherd.center[1], front[0] - shepherd.center[0])
+        if self.step_heading0 is None:
+            self.step_heading0 = heading
+        turned = abs(degrees((heading - self.step_heading0 + pi) % (2 * pi) - pi))
+        if turned < STEP_TURN_DEG:
+            t = ESCORT_TURN_SPEED
+            return Action((t, -t) if angle > 0 else (-t, t),
+                          f"Escort {cls} | step | Turn {'right' if angle > 0 else 'left'}",
+                          target, beacon=BEACON_ESCORT)
+        self.step_heading0 = None
+        self.segment_from = shepherd.center
+        return straight
+
+    def _handshake_done(self):
+        """Ja ouviu um 'vejo-te' (30) depois de lhe pedir para o procurar (3)?"""
+        if self.heard is None or self.carrying_class is None:
+            return True
+        return self.heard.get(ACK_SEEING + CLASS_CODE.get(self.carrying_class, 0), -1e9) > self.follow_since
+
     def _escort_move(self, action, now):
         """Antes de arrancar para o curral, garante que a ovelha ja o ve (ou espera um bocado)."""
         left, right = action.wheels
-        if left == -right and left != 0:          # a rodar no sitio
+        if left == -right and left != 0 and self._handshake_done():   # a rodar no sitio (nunca antes do 30)
             if not self.escort_pivoting:
                 self.pivot_started = now
             self.escort_pivoting = True
@@ -320,9 +393,11 @@ class ShepherdController:
         """Modo IR: a ovelha levada e o blob da cor dela mais perto do pastor."""
         if shepherd is None or self.carrying_class is None:
             return []
-        blobs = detections.blue_sheep if self.carrying_class == "blue" else detections.green_sheep
+        # 8 Dez: qualquer cor (de dia a cor nao e fiavel; a classe ja veio do IR)
+        blobs = detections.blue_sheep + detections.green_sheep
         limit = CARRIED_MAX_CM * px_per_cm(shepherd)
-        near = [b for b in blobs if dist(b.center, shepherd.center) <= limit]
+        too_close = MIN_SHEEP_GAP_CM * px_per_cm(shepherd)
+        near = [b for b in blobs if too_close <= dist(b.center, shepherd.center) <= limit]
         return [min(near, key=lambda b: dist(b.center, shepherd.center))] if near else []
 
     def _beacon(self):
@@ -385,9 +460,14 @@ class ShepherdController:
             corral = self._corral(detections)
             if captured:
                 self.last_captured_time = now
+            if captured:
+                self.last_sheep_pos = min(captured, key=lambda c: dist(c.center, corral.center) if corral else 0).center
             sheep_inside = corral is not None and any(
                 dist(c.center, corral.center) <= self.corral_zone for c in captured
             )
+            # Em cima do papel do curral a camara deixa de a ver: se desapareceu MESMO ao pe do curral, esta la
+            if not captured and corral is not None and self.last_sheep_pos is not None:
+                sheep_inside = dist(self.last_sheep_pos, corral.center) <= 1.8 * self.corral_zone
             if sheep_inside:
                 # So larga com a ovelha MESMO no curral (o IR de entrega chega longe e congela-a onde estiver)
                 self._enter("dropping", now)
@@ -421,6 +501,7 @@ class ShepherdController:
                 self.last_captured_time = now
                 self.last_ack_time = now
                 self.returning = True   # primeiro chega-se a ela
+                self.staged = False
                 self._enter("escorting", now)
                 captured = self._carried_blob(detections, shepherd)
         elif self.state == "hunting":
@@ -468,10 +549,20 @@ class ShepherdController:
                               beacon=BEACON_ESCORT)
 
             sheep = min(captured, key=lambda c: dist(c.center, shepherd.center), default=None)
-            if sheep is None and now - self.last_captured_time > 0.5:
-                # Nao ve a ovelha: nao vai para o curral as cegas, espera (continua a emitir)
-                return Action(STOP, f"Escort {self.carrying_class} | can't see sheep [IR=3]",
-                              beacon=BEACON_ESCORT)
+            if sheep is not None:
+                self.last_sheep_pos = sheep.center
+            elif (self.last_sheep_pos is not None and not self.returning and not self.align_pending
+                  and dist(self.last_sheep_pos, corral.center) <= 1.3 * max(SHEEP_INSIDE_CM * ppc, 0.75 * max(corral.box[2:]))):
+                # Desapareceu em cima do papel do curral (a camara apaga o papel): ja esta la dentro
+                self.corral_zone = max(SHEEP_INSIDE_CM * ppc, 0.75 * max(corral.box[2:]))
+                self._enter("dropping", now)
+                return Action(STOP, f"Dropping {self.carrying_class} (on corral paper) [IR=12]",
+                              corral, beacon=BEACON_CORRAL)
+            if sheep is None:
+                # Nao ve a ovelha: NUNCA vai para o curral as cegas, espera. (Antes, logo a seguir a
+                # captura, arrancava com IR=3 sem a ver.) Emite 1 se ainda se esta a posicionar.
+                return Action(STOP, f"Escort {self.carrying_class} | can't see sheep [IR={self._beacon()}]",
+                              beacon=self._beacon())
             if sheep is not None:
                 gap = dist(sheep.center, shepherd.center)
                 side_ok = True
@@ -505,21 +596,38 @@ class ShepherdController:
                 # 1.o passo depois de chegar a ela: virar-lhe a TRASEIRA (ela fica mesmo atras).
                 # Como ele esta do lado do curral, fica tambem virado (quase) para o curral.
                 sx, sy = shepherd.center
-                away = Waypoint((round(2 * sx - sheep.center[0]), round(2 * sy - sheep.center[1])))
+                a = atan2(sy - sheep.center[1], sx - sheep.center[0])        # direcao "fugir dela"
+                # v21: em vez de ficar exatamente de costas, vira-se ja ate ALIGN_BIAS_DEG para o curral
+                # (ela ve-o na mesma: procura-o a rodar) -> depois tem de curvar menos com ela atras
+                to_corral = atan2(corral.center[1] - sy, corral.center[0] - sx)
+                d = (to_corral - a + pi) % (2 * pi) - pi
+                a += max(-radians(ALIGN_BIAS_DEG), min(radians(ALIGN_BIAS_DEG), d))
+                away = Waypoint((round(sx + 100 * cos(a)), round(sy + 100 * sin(a))))
                 # Emite 1 ("fica parada") enquanto roda, para ela nao andar atras da frente dele.
                 if self.align_since is None:
                     self.align_since = now
                 angle = bearing(shepherd, front, away.center)
                 label = f"Escort {self.carrying_class} | turning back to sheep [IR=1]"
-                if angle is not None and abs(angle) > ALIGN_AWAY_ANGLE:
-                    wheels = ((ESCORT_TURN_SPEED, -ESCORT_TURN_SPEED) if angle > 0
-                              else (-ESCORT_TURN_SPEED, ESCORT_TURN_SPEED))
-                    return Action(wheels, label, away, beacon=BEACON_CAPTURE)
-                if now - self.align_since < FREEZE_MIN:
+                if not getattr(detections, "shepherd_fresh", True):
+                    # Posicao do pastor de um frame antigo (ArUco tremido): nao roda as cegas, espera
                     return Action(STOP, label, away, beacon=BEACON_CAPTURE)
+                if angle is not None and abs(angle) > ALIGN_AWAY_ANGLE:
+                    self.align_ok_since = None
+                    turn = max(ALIGN_MIN_TURN, min(ALIGN_MAX_TURN, round(3 * abs(angle))))
+                    wheels = (turn, -turn) if angle > 0 else (-turn, turn)
+                    return Action(wheels, label, away, beacon=BEACON_CAPTURE)
+                if self.align_ok_since is None:
+                    self.align_ok_since = now
+                # Parado e alinhado: confirma durante ALIGN_SETTLE (a camara tem atraso; se passou do
+                # ponto, o frame seguinte mostra-o e ele volta a corrigir)
+                if now - self.align_ok_since < ALIGN_SETTLE or now - self.align_since < FREEZE_MIN:
+                    return Action(STOP, label, away, beacon=BEACON_CAPTURE)
+                self.align_ok_since = None
                 # De costas para ela: agora sim, "procura-me" (3). So arranca com um "vejo-te" novo.
                 self.align_pending = False
                 self.align_since = None
+                self.step_heading0 = None
+                self.segment_from = None
                 self.follow_since = now
                 self.see_wait_start = None
                 self.escort_pivoting = False
@@ -545,6 +653,11 @@ class ShepherdController:
                 return Action((ESCORT_SPEED, ESCORT_SPEED), f"Passing {self.carrying_class} corral [IR=3]",
                               corral, beacon=BEACON_ESCORT)
 
+            if ESCORT_SMOOTH_TURNS:
+                if STEP_TURNS:
+                    return self._escort_move(self._escort_step(shepherd, front, corral, ppc), now)
+                return self._escort_move(self._escort_arc(shepherd, front, corral), now)
+
             if sheep is not None:
                 waypoint = detour_waypoint(shepherd, sheep, corral, DETOUR_CM * ppc)
                 if waypoint is not None:
@@ -559,6 +672,10 @@ class ShepherdController:
         # --- Cacar: emite sempre IR=1 -------------------------------------------
         candidates = ([("blue", s) for s in detections.blue_sheep]
                       + [("green", s) for s in detections.green_sheep])
+        corrals = [c for c in (detections.blue_corral, detections.green_corral) if c is not None]
+        candidates = [(k, s) for k, s in candidates
+                      if all(dist(s.center, c.center) > DELIVERED_IGNORE_CM * ppc for c in corrals)
+                      and dist(s.center, shepherd.center) >= MIN_SHEEP_GAP_CM * ppc]
         if not candidates:
             return Action(STOP, "No sheep visible [IR=1]", beacon=BEACON_CAPTURE)
 

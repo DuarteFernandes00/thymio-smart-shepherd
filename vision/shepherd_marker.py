@@ -11,6 +11,10 @@ SHEPHERD_MARKER_ID = 0
 BLUE_CORRAL_ID = 1
 GREEN_CORRAL_ID = 2
 HOLD_FRAMES = 10  # Mantem a ultima leitura do pastor durante breves falhas
+# 8 Dez: os currais sao fixos. Uma leitura errada (ex.: o ArUco do pastor tremido lido como ID 1)
+# mudava o curral de sitio -> o papel do curral passava a ser visto como ovelha. Agora:
+CORRAL_CONFIRM_FRAMES = 3   # 1.a vez: tem de ser visto 3 frames no mesmo sitio
+CORRAL_MOVE_FRAMES = 30     # mudar de sitio: 30 frames (~2 s) seguidas no sitio novo (se o mudarem a mao)
 
 
 def _dictionary():
@@ -42,6 +46,30 @@ class ArenaMarkers:
         # Currais sao estaticos: mantem a ultima posicao mesmo se um robo os tapar.
         self._blue_corral = None
         self._green_corral = None
+        self._candidate = {"_blue_corral": None, "_green_corral": None}   # (box, area, vezes)
+
+    @staticmethod
+    def _same_place(box_a, box_b):
+        ax, ay, aw, ah = box_a
+        bx, by, bw, bh = box_b
+        size = max(aw, ah, bw, bh)
+        return abs((ax + aw / 2) - (bx + bw / 2)) < 0.5 * size and abs((ay + ah / 2) - (by + bh / 2)) < 0.5 * size
+
+    def _update_corral(self, key, box, area, shepherd_box):
+        """Curral fixo: so aceita leituras no mesmo sitio; mudar de sitio exige muitas leituras."""
+        if shepherd_box is not None and self._same_place(shepherd_box, box):
+            return   # e o ArUco do pastor mal lido
+        stored = getattr(self, key)
+        if stored is not None and self._same_place(stored[0], box):
+            setattr(self, key, (box, area))
+            self._candidate[key] = None
+            return
+        cand = self._candidate[key]
+        count = cand[2] + 1 if cand is not None and self._same_place(cand[0], box) else 1
+        self._candidate[key] = (box, area, count)
+        if count >= (CORRAL_CONFIRM_FRAMES if stored is None else CORRAL_MOVE_FRAMES):
+            setattr(self, key, (box, area))
+            self._candidate[key] = None
 
     def find_all(self, frame):
         """Devolve (shepherd, blue_corral, green_corral).
@@ -54,6 +82,7 @@ class ArenaMarkers:
         corners, ids, _ = self.detector.detectMarkers(gray)
 
         found_shepherd = None
+        corral_reads = []
         if ids is not None:
             for c, raw_id in zip(corners, ids.flatten()):
                 marker_id = int(raw_id)
@@ -68,9 +97,12 @@ class ArenaMarkers:
                         (round(float(front[0])), round(float(front[1]))),
                     )
                 elif marker_id == self.blue_corral_id:
-                    self._blue_corral = (box, area)
+                    corral_reads.append(("_blue_corral", box, area))
                 elif marker_id == self.green_corral_id:
-                    self._green_corral = (box, area)
+                    corral_reads.append(("_green_corral", box, area))
+        shepherd_box = (found_shepherd or self._last_shepherd or (None,))[0]
+        for key, box, area in corral_reads:
+            self._update_corral(key, box, area, shepherd_box)
 
         if found_shepherd is not None:
             self._last_shepherd = found_shepherd
