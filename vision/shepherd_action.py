@@ -257,6 +257,7 @@ class ShepherdController:
         self.align_pending = False
         self.align_since: float | None = None
         self.align_ok_since: float | None = None
+        self._gap_cm = 0.0          # distancia pastor-ovelha no ultimo frame (cm)
         self.follow_since = -1e9   # quando passou a emitir 3 ("procura-me"), ja de costas para ela
 
     def _sheep_sees_me(self):
@@ -351,6 +352,13 @@ class ShepherdController:
             return action
         if self.see_wait_start is None:
             self.see_wait_start = now
+        if self._gap_cm > RESUME_CM + 4 and not self._handshake_done():
+            # 8 Dez: a ovelha (v20) so roda no sitio, ja nao anda: se esta longe demais para o ver,
+            # e ele que volta para junto dela (IR=1) e se vira outra vez
+            self.see_wait_start = None
+            self.returning = True
+            return Action(STOP, f"Escort {self.carrying_class} | too far for her, going back [IR=1]",
+                          action.target, beacon=BEACON_CAPTURE)
         if now - self.see_wait_start < SEE_WAIT_MAX:
             # Parado de costas: e ELA que roda e se chega a ele (v16). Recuar tapava-lhe a rotacao.
             return Action(STOP, f"Escort {self.carrying_class} | waiting: sheep must see me [IR=3]",
@@ -565,6 +573,7 @@ class ShepherdController:
                               beacon=self._beacon())
             if sheep is not None:
                 gap = dist(sheep.center, shepherd.center)
+                self._gap_cm = gap / ppc
                 side_ok = True
                 if STAGE_ON_CORRAL_SIDE:
                     offset = self._corral_side_offset(shepherd, sheep, corral)

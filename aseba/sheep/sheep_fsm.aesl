@@ -1,5 +1,5 @@
 # ==============================================================================
-# THYMIO II - MAQUINA DE ESTADOS DA OVELHA (v19)
+# THYMIO II - MAQUINA DE ESTADOS DA OVELHA (v20)
 # Estado 0 = PERDIDA | 1 = SEGUIR O PASTOR | 2 = NO CURRAL (topo apagado, anel aceso)
 # Recebe: 1 -> capturada / FICA PARADA | 3 -> procura o pastor e segue-o | 12 (3x seguidas) -> entregue
 # Envia (so durante ~1-4 s quando algo muda; no resto do tempo fica calada, tx = 0):
@@ -28,6 +28,9 @@
 #      lado dela, onde ela nao tem sensores.
 # v19: parada mas sem o ouvir ha 3 s (ele esta do lado dela, onde nao ha sensores): RODA no sitio
 #      (sem andar) ate o voltar a ouvir. Na v18 ficava quieta e, de lado, nunca recebia o "procura-me".
+# v20: procura simples e sempre igual: ao receber o "procura-me" (3) fica 1 s quieta e depois RODA
+#      NO SITIO (nunca anda para a frente) ate o ver; ao fim de 10 s troca o sentido da rotacao.
+#      O lado por onde comeca e o lado de onde vem o sinal dele.
 # v6: LEDs que confundem a camara desligados (sensores + temperatura), passeio mais
 #     lento e com mais curvas, segue o pastor tambem quando ele esta mais longe
 #     (vira para o lado de onde chega o sinal IR).
@@ -76,7 +79,9 @@ var FOLLOW_MAX = 150          # Velocidade maxima a seguir o pastor
 var TURN_TO_IR = 100           # Rotacao no sitio para o lado de onde vem o sinal IR
 var SEARCH_TURN = 80          # v17: 3 s sem ver o pastor (depois do 3): roda a esta velocidade ate o ver
 var search_dir = 1            # sentido da ultima rotacao (1 = direita, -1 = esquerda)
-var CREEP_TO_IR = 50          # Sinal centrado a frente mas ainda nao o ve: aproxima-se a esta velocidade
+var search_ticks = 0          # v20: ciclos desde o "procura-me" sem o ver
+var SEARCH_WAIT = 10          # v20: 1 s quieta antes de comecar a rodar
+var SEARCH_FLIP = 100         # v20: 10 s a rodar para um lado -> troca de sentido
 
 state = 0
 if SHEEP_CLASS == 1 then
@@ -187,6 +192,15 @@ onevent prox.comm
     elseif state == 1 and prox.comm.rx == 3 then
         ir_ticks = 0
         deliver_hits = 0
+        if follow_ok == 0 then
+            search_ticks = 0
+            # comeca a rodar para o lado de onde vem o sinal (esquerda: 0,1,5 | direita: 3,4,6)
+            if sh_int[0] + sh_int[1] + sh_int[5] > sh_int[3] + sh_int[4] + sh_int[6] then
+                search_dir = -1
+            else
+                search_dir = 1
+            end
+        end
         follow_ok = 1
     elseif state == 1 and prox.comm.rx == 12 then
         ir_ticks = 0
@@ -251,6 +265,7 @@ onevent prox
             if near > NEAR_MIN then
                 if see_ticks < 100 then see_ticks = see_ticks + 1 end
                 unsee_ticks = 0
+                search_ticks = 0
             else
                 if unsee_ticks < 100 then unsee_ticks = unsee_ticks + 1 end
                 see_ticks = 0
@@ -289,27 +304,17 @@ onevent prox
                 if speed > FOLLOW_MAX then speed = FOLLOW_MAX end
                 if speed < 40 then speed = 40 end
             else
-                # Ainda nao o ve. diff > 0: sinal mais a esquerda | diff < 0: mais a direita
+                # v20: ainda nao o ve -> 1 s quieta, depois roda no sitio (sem andar) ate o ver;
+                # ao fim de 10 s a rodar troca de sentido
                 speed = 0
                 steer = 0
-                diff = (sh_int[0] + sh_int[1]) - (sh_int[3] + sh_int[4])
-                if front_ir > 0 and diff <= front_ir / 5 and diff >= -front_ir / 5 then
-                    # Sinal centrado a frente: chega-se devagar (esta longe demais para o ver)
-                    speed = CREEP_TO_IR
-                elseif unsee_ticks >= 30 then
-                    # v17: 3 s sem o ver: roda sempre no mesmo sentido ate o apanhar a frente
+                search_ticks = search_ticks + 1
+                if search_ticks >= SEARCH_WAIT then
                     steer = SEARCH_TURN * search_dir
-                elseif front_ir > 0 then
-                    # So o ouve: roda no sitio para o lado do sinal
-                    if diff > 0 then search_dir = -1 else search_dir = 1 end
-                    steer = TURN_TO_IR * search_dir
-                elseif back_ir > 0 then
-                    # Pastor atras: roda para o lado dele
-                    if sh_int[5] > sh_int[6] then search_dir = -1 else search_dir = 1 end
-                    steer = TURN_TO_IR * search_dir
-                else
-                    # Nao sabe de que lado esta: roda para o ultimo lado
-                    steer = SEARCH_TURN * search_dir
+                end
+                if search_ticks >= SEARCH_WAIT + SEARCH_FLIP then
+                    search_dir = -search_dir
+                    search_ticks = SEARCH_WAIT
                 end
             end
             motor.left.target = speed + steer
