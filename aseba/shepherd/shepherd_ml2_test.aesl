@@ -1,8 +1,8 @@
 # ==============================================================================
-# THYMIO II - PASTOR DE TESTE (ML2: Emissao IR + Movimento Lento + Re)
-# Frente: para se em marcha-atras, senao anda p/ frente
-# Tras: para se em marcha-a-frente, senao faz marcha-atras
-# Esquerda/Direita: curva suave | Centro: para
+# THYMIO II - TEST SHEPHERD (ML2: IR transmission + slow movement)
+# Forward: stop while reversing, otherwise drive forward
+# Backward: stop while driving forward, otherwise reverse
+# Left/Right: turn gently | Center: stop
 # ==============================================================================
 
 var left_spd = 0
@@ -12,10 +12,11 @@ var back_prev = 0
 var front_blocked = 0
 var back_blocked = 0
 
-call leds.top(32, 0, 0)       # Vermelho = Pastor
-call prox.comm.enable(1)      # Liga emissor IR
-prox.comm.tx = 1              # Emite continuamente o codigo de captura (1)
+call leds.top(32, 0, 0)       # Red = shepherd
+call prox.comm.enable(1)      # Enable the IR transmitter
+prox.comm.tx = 1              # Continuously transmit capture code (1)
 
+# Button presses choose the desired wheel directions.
 onevent buttons
     if button.forward == 1 and fwd_prev == 0 then
         if left_spd < 0 or right_spd < 0 then
@@ -53,6 +54,7 @@ onevent buttons
     end
 
 onevent prox
+    # Read obstacle sensors once per proximity event and block motion in that direction.
     front_blocked = 0
     back_blocked = 0
 

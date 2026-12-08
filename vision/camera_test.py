@@ -3,6 +3,7 @@ from config import CAMERA_URL
 
 cap = cv2.VideoCapture(CAMERA_URL)
 
+# Fail fast if the configured camera stream cannot be opened.
 if not cap.isOpened():
     print(f"Erro ao abrir a câmara em {CAMERA_URL}")
     exit(1)

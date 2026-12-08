@@ -1,9 +1,9 @@
-"""Camara por cima da arena: deteta o pastor e os currais (ArUco) e as ovelhas, e conduz o pastor.
+"""Overhead arena camera: detect the shepherd, corrals (ArUco), and sheep, then control the shepherd.
 
-Correr: python vision/track_thymio_camera.py      (--preview = so ver, sem ligar ao robo)
-Teclas: S = comecar/pausa | R = pastor volta a cacar | M = mascaras | Q / Esc = sair
-        B / G e depois clicar na ovelha = recalibrar o azul / verde no local
-        clicar no video = mostra o HSV desse ponto
+Run: python vision/track_thymio_camera.py      (--preview = view only, do not connect to the robot)
+Keys: S = start/pause | R = make the shepherd hunt again | M = masks | Q / Esc = quit
+      B / G, then click a sheep = recalibrate blue / green for the current lighting
+      Click the video = print the HSV value at that point
 """
 
 import argparse
@@ -37,23 +37,23 @@ else:
     CAMERA_INDEX = CAMERA_URL
     CAMERA_BACKEND = cv2.CAP_ANY
 
-# --- Ovelhas: detecao da mancha luminosa azul/verde (nao depende do corpo branco) -------------
-# Camo / DroidCam podem deixar o corpo do Thymio quase da mesma cor que a mesa branca.
-# A versao anterior juntava mesa e robo numa grande area e rejeitava ambos.
-# HSV OpenCV: H 0..179, S/V 0..255. Ajustar no local com B/G + clique na LUZ colorida.
+# --- Sheep: blue/green LED-light detection (independent of the white body) ------------------
+# Camo / DroidCam can make the Thymio body nearly the same color as the white table.
+# The previous version merged the table and robot into one large area and rejected both.
+# OpenCV HSV: H 0..179, S/V 0..255. Adjust locally with B/G + click on the colored light.
 BLUE = ((90, 24, 135), (135, 255, 255))
 GREEN = ((35, 40, 95), (87, 255, 255))
-WHITE = ((0, 0, 195), (179, 120, 255))  # apenas mascara de diagnostico
+WHITE = ((0, 0, 195), (179, 120, 255))  # Diagnostic mask only
 THYMIO_CM = 11
 SHEPHERD_BODY_CM = 9.0
-CORRAL_MARKER_SCALE = 1.2  # ocultar so o marcador, nao o curral inteiro
-MIN_LED_AREA_RATIO = 0.015  # area minima do LED relativamente a um Thymio
+CORRAL_MARKER_SCALE = 1.2  # Hide only the marker, not the whole corral
+MIN_LED_AREA_RATIO = 0.015  # Minimum LED area relative to a Thymio
 MAX_LED_AREA_RATIO = 1.65
-GREEN_DOMINANCE = 0.32    # verde deve representar >=32% dos pixeis coloridos da mancha
+GREEN_DOMINANCE = 0.32    # Green must represent at least 32% of the colored pixels
 RESIZE_MIN = 5
 MARKER_KERNEL = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
 
-RESEND_EVERY = 0.5  # reenvia as rodas mesmo sem mudanca (se um comando se perder, o robo nao fica parado)
+RESEND_EVERY = 0.5  # Resend wheel commands even if unchanged, protecting against lost packets
 VIDEO_WINDOW = "Thymio Camera control"
 MASK_WINDOW = "Color masks"
 
@@ -77,28 +77,28 @@ class FrameDetections:
     front: tuple[int, int] | None = None
     blue_corral: Detection | None = None
     green_corral: Detection | None = None
-    shepherd_fresh: bool = True   # False = posicao do pastor guardada de um frame anterior (ArUco falhou)
+    shepherd_fresh: bool = True   # False = shepherd position retained from a previous frame
 
 
 class ThymioDetector:
-    """Deteta o pastor e os currais (ArUco) e as ovelhas (corpo + cor do LED)."""
+    """Detect the shepherd and corrals with ArUco and the sheep with LED color."""
 
     def __init__(self):
         self.markers = ArenaMarkers()
-        self.last_ppc = None   # px/cm da ultima vez que viu o pastor
+        self.last_ppc = None   # Pixels per centimeter from the last shepherd detection
 
     def detect_white(self, hsv, raw_blue, raw_green, shepherd, corrals, ppc):
-        """Deteta LEDs azuis/verdes diretamente, inclusive sobre mesas brancas.
+        """Detect blue/green LEDs directly, including over white tables.
 
-        Evita depender da segmentacao do corpo do Thymio: o corpo branco pode
-        desaparecer completamente contra o fundo branco da arena.
-        A deteccao devolve a caixa da mancha luminosa, proxima do centro do robo.
+        Avoids relying on Thymio body segmentation, because the white body can
+        disappear completely against the arena background.
+        Returns the bounding box of each light close to the robot center.
         """
         blue_mask = cv2.morphologyEx(raw_blue, cv2.MORPH_OPEN, MARKER_KERNEL)
         green_mask = cv2.morphologyEx(raw_green, cv2.MORPH_OPEN, MARKER_KERNEL)
         color_mask = cv2.bitwise_or(blue_mask, green_mask)
 
-        # Unir reflexos separados da mesma luz (por exemplo, LED e halo).
+        # Merge separate reflections from the same light, such as the LED and halo.
         robot_px = THYMIO_CM * ppc if ppc else None
         gap = int(round(0.14 * robot_px)) if robot_px else 9
         gap = max(5, min(17, gap))
@@ -108,14 +108,14 @@ class ThymioDetector:
             cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (gap, gap)),
         )
 
-        # O pastor pode ter reflexos azuis/verdes; nao contaremos a sua carapaca.
+        # The shepherd may reflect blue or green; exclude its body from sheep candidates.
         if shepherd is not None and ppc:
             cv2.circle(
                 merged, shepherd.center, round(SHEPHERD_BODY_CM * ppc),
                 0, cv2.FILLED,
             )
-        # O ArUco e preto/branco. Nao apagar a zona fixa do curral: uma ovelha
-        # em cima do papel tem de continuar visivel para confirmar a chegada.
+        # ArUco markers are black and white. Do not erase the fixed corral zone:
+        # a sheep on the marker paper must remain visible to confirm arrival.
 
         frame_h, frame_w = merged.shape
         thymio_area = robot_px * robot_px if robot_px else None
@@ -130,10 +130,10 @@ class ThymioDetector:
             x, y, w, h = cv2.boundingRect(contour)
             if min(w, h) < RESIZE_MIN or max(w, h) > 3.0 * min(w, h):
                 continue
-            # Contornos finos do curral/texto e objetos muito maiores do que o LED.
+            # Reject thin corral/text contours and objects much larger than the LED.
             if robot_px and (w > 1.6 * robot_px or h > 1.6 * robot_px):
                 continue
-            # Evitar contornos cortados junto das bordas do video.
+            # Reject contours cut by the image borders.
             if x <= 1 or y <= 1 or x + w >= frame_w - 1 or y + h >= frame_h - 1:
                 continue
 
@@ -148,7 +148,7 @@ class ThymioDetector:
             box = (x, y, w, h)
             (green if is_green else blue).append(Detection(box, float(total_color)))
 
-        # Mostrar a mascara efetivamente utilizada quando o utilizador carrega M.
+        # Return the effective mask for display when the user presses M.
         return blue, green, merged
 
     def detect(self, frame, include_masks=False):
@@ -240,14 +240,14 @@ def draw_frame(frame, detections, front, action, driving):
 
 
 def calibrated_range(h, s, v, hue_margin=12):
-    """Intervalo HSV a volta de uma cor medida no local (para usar com luz diferente)."""
+    """Build an HSV range around a locally measured color for changed lighting."""
     low = (max(0, int(h) - hue_margin), max(25, int(s * 0.5)), max(70, int(v * 0.55)))
     high = (min(179, int(h) + hue_margin), 255, 255)
     return low, high
 
 
 def print_hsv_at_click(event, x, y, flags, param):
-    """Clique no video: imprime o HSV mediano a volta do ponto. Depois de B / G, recalibra essa cor."""
+    """Print the median HSV near a video click and recalibrate B/G when selected."""
     global BLUE, GREEN
     frame = param.get("frame")
     if event != cv2.EVENT_LBUTTONDOWN or frame is None:
@@ -262,14 +262,14 @@ def print_hsv_at_click(event, x, y, flags, param):
         else:
             GREEN = new
         print(f"*** {target.upper()} recalibrado: {new}  (H={h:.0f} S={s:.0f} V={v:.0f})", flush=True)
-        print(f"    Para ficar para sempre, poe no topo do ficheiro: {target.upper()} = {new}", flush=True)
+        print(f"    To keep it permanently, add this at the top of the file: {target.upper()} = {new}", flush=True)
         return
     print(f"HSV em ({x},{y}): H={h:.0f} S={s:.0f} V={v:.0f}   [BLUE H {BLUE[0][0]}-{BLUE[1][0]} "
           f"| GREEN H {GREEN[0][0]}-{GREEN[1][0]}]", flush=True)
 
 
 def run_camera(stop_distance, controls=None, camera_override=None):
-    # Mantem o comportamento antigo por defeito; permite telemovel/IP via --camera.
+    # Keep the default camera behavior; allow phone/IP cameras via --camera.
     source = CAMERA_INDEX
     backend = CAMERA_BACKEND
     if camera_override is not None:
@@ -310,7 +310,7 @@ def run_camera(stop_distance, controls=None, camera_override=None):
                     action = controller.step(detections, front, stop_distance, heard=controls.heard)
                 now_t = time.monotonic()
                 refresh = now_t - last_wheels_sent > RESEND_EVERY
-                # Renovar tambem o beacon: o watchdog do pastor pode te-lo desligado.
+                # Renew the beacon too: the shepherd watchdog may have stopped it.
                 if action.beacon != previous_beacon or refresh:
                     controls.send_beacon(action.beacon)
                     if action.beacon != previous_beacon:
@@ -323,8 +323,8 @@ def run_camera(stop_distance, controls=None, camera_override=None):
             else:
                 action = controller.step(detections, front, stop_distance)
 
-            clicked["frame"] = frame.copy()  # copia sem desenhos, para o clique de HSV
-            # Escreve no terminal sempre que "o que o pastor esta a fazer" muda (ignora o "como")
+            clicked["frame"] = frame.copy()  # Copy without drawings for an HSV click
+            # Print only when the shepherd's high-level action changes (ignore motion details)
             parts = action.label.split(" | ")
             if len(parts) > 1 and parts[-1].startswith(("Forward", "Turn")):
                 parts = parts[:-1]

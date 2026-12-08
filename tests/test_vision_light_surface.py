@@ -1,4 +1,4 @@
-"""Regressoes de visao: ovelhas sobre fundo claro, sem depender de segmento branco."""
+"""Vision regressions: detect sheep over a light floor without relying on white segmentation."""
 
 import sys
 import unittest
@@ -15,7 +15,7 @@ from track_thymio_camera import ThymioDetector
 class VisionOnWhiteFloor(unittest.TestCase):
     def make_frame(self, blue=True, green=True):
         frame = np.full((720, 1000, 3), (216, 217, 215), dtype=np.uint8)
-        # Pastor (ArUco 0) de cerca de 5.6 cm de lado.
+        # Shepherd ArUco (ID 0), approximately 5.6 cm across.
         marker = cv2.aruco.generateImageMarker(_dictionary(), 0, 200)
         marker = cv2.resize(marker, (58, 58))
         frame[580:638, 90:148] = cv2.cvtColor(marker, cv2.COLOR_GRAY2BGR)

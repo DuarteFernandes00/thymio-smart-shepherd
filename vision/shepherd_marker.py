@@ -1,6 +1,6 @@
-"""Marcadores ArUco da arena: Pastor (ID 0), Curral Azul (ID 1) e Curral Verde (ID 2).
+"""ArUco arena markers: Shepherd (ID 0), Blue Corral (ID 1), and Green Corral (ID 2).
 
-Gerar os 3 marcadores para imprimir:   python vision/shepherd_marker.py
+Generate the three markers for printing: python vision/shepherd_marker.py
 """
 from __future__ import annotations
 
@@ -10,11 +10,10 @@ import numpy as np
 SHEPHERD_MARKER_ID = 0
 BLUE_CORRAL_ID = 1
 GREEN_CORRAL_ID = 2
-HOLD_FRAMES = 10  # Mantem a ultima leitura do pastor durante breves falhas
-# 8 Dez: os currais sao fixos. Uma leitura errada (ex.: o ArUco do pastor tremido lido como ID 1)
-# mudava o curral de sitio -> o papel do curral passava a ser visto como ovelha. Agora:
-CORRAL_CONFIRM_FRAMES = 3   # 1.a vez: tem de ser visto 3 frames no mesmo sitio
-CORRAL_MOVE_FRAMES = 30     # mudar de sitio: 30 frames (~2 s) seguidas no sitio novo (se o mudarem a mao)
+HOLD_FRAMES = 10  # Keep the latest shepherd reading during brief detection failures
+# Corrals are fixed. Rejecting a moving or misidentified marker prevents a false corral update.
+CORRAL_CONFIRM_FRAMES = 3   # First placement: see the marker for 3 frames in the same place
+CORRAL_MOVE_FRAMES = 30     # Moved manually: require 30 consecutive frames (~2 s) in the new place
 
 
 def _dictionary():
@@ -30,8 +29,8 @@ class ArenaMarkers:
     ):
         params = cv2.aruco.DetectorParameters()
         params.cornerRefinementMethod = cv2.aruco.CORNER_REFINE_SUBPIX
-        # Mais tolerante a imagem tremida (pastor a rodar). Testado com desfoque sintetico:
-        # desfoque de 21 px passou de 2/40 para 40/40 deteccoes, sem piorar a direcao.
+        # More tolerant of motion blur while the shepherd rotates. Synthetic blur testing:
+        # detection rose from 2/40 to 40/40 with 21 px blur without worsening direction.
         params.polygonalApproxAccuracyRate = 0.06
         params.adaptiveThreshWinSizeMax = 53
         params.adaptiveThreshWinSizeStep = 6
@@ -43,7 +42,7 @@ class ArenaMarkers:
         self.green_corral_id = green_corral_id
         self._last_shepherd = None
         self._missed_shepherd = 0
-        # Currais sao estaticos: mantem a ultima posicao mesmo se um robo os tapar.
+        # Corrals are static: retain their last position while a robot occludes them.
         self._blue_corral = None
         self._green_corral = None
         self._candidate = {"_blue_corral": None, "_green_corral": None}   # (box, area, vezes)
@@ -56,9 +55,9 @@ class ArenaMarkers:
         return abs((ax + aw / 2) - (bx + bw / 2)) < 0.5 * size and abs((ay + ah / 2) - (by + bh / 2)) < 0.5 * size
 
     def _update_corral(self, key, box, area, shepherd_box):
-        """Curral fixo: so aceita leituras no mesmo sitio; mudar de sitio exige muitas leituras."""
+        """Fixed corral: only accept readings in the same place; moved markers require more frames."""
         if shepherd_box is not None and self._same_place(shepherd_box, box):
-            return   # e o ArUco do pastor mal lido
+            return   # Ignore a shepherd marker misidentified as a corral
         stored = getattr(self, key)
         if stored is not None and self._same_place(stored[0], box):
             setattr(self, key, (box, area))
@@ -72,11 +71,11 @@ class ArenaMarkers:
             self._candidate[key] = None
 
     def find_all(self, frame):
-        """Devolve (shepherd, blue_corral, green_corral).
+        """Return (shepherd, blue_corral, green_corral).
 
-        shepherd     = (box, area, front) ou None
-        blue_corral  = (box, area) ou None
-        green_corral = (box, area) ou None
+        shepherd     = (box, area, front) or None
+        blue_corral  = (box, area) or None
+        green_corral = (box, area) or None
         """
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
         corners, ids, _ = self.detector.detectMarkers(gray)
@@ -120,7 +119,7 @@ def _save_marker(marker_id: int, label: str, filename: str):
     img = cv2.copyMakeBorder(img, 150, 100, 100, 100, cv2.BORDER_CONSTANT, value=255)
     cv2.putText(img, label, (100, 75), cv2.FONT_HERSHEY_SIMPLEX, 1.5, 0, 4)
     cv2.imwrite(filename, img)
-    print(f"Escrito {filename} (ID {marker_id}).")
+    print(f"Saved {filename} (ID {marker_id}).")
 
 
 if __name__ == "__main__":

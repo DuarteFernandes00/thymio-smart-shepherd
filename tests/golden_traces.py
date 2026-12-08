@@ -1,6 +1,6 @@
-"""Rasto de referencia: corre varios cenarios simulados (modo IR, configuracao atual) e grava TODAS as
-acoes do pastor (estado, texto, rodas, IR) frame a frame. Serve para provar que a limpeza do codigo
-nao muda o comportamento:  python3 golden.py antes.json  ...  python3 golden.py depois.json"""
+"""Reference trace: run several simulated IR scenarios with the current configuration and record
+every shepherd action (state, text, wheels, IR) per frame. This verifies that code cleanup does
+not change behavior: python3 golden.py before.json ... python3 golden.py after.json"""
 import json, math, random, sys
 import sys as _sys
 from pathlib import Path as _Path
@@ -24,7 +24,7 @@ def scenario(corral_xy, sheep_xy, sheep_th, shep_xy, shep_th, drop=0.0, seed=0, 
         front = (round(x + 30 * math.cos(th)), round(y + 30 * math.sin(th)))
         shep_det = None if rnd.random() < drop else box(x, y, 30)
         sheep_list = [] if rnd.random() < drop else [box(ox, oy, 60)]
-        if state == 2: sheep_list = []                    # entregue: LEDs desligados
+        if state == 2: sheep_list = []                    # Delivered: LEDs turn off
         d = FrameDetections(shepherd=shep_det, blue_sheep=sheep_list, green_sheep=[], front=front if shep_det else None, blue_corral=CORRAL, green_corral=CORRAL)
         a = c.step(d, d.front, heard=heard)
         trace.append([c.state, a.label, list(a.wheels), a.beacon])
@@ -74,10 +74,10 @@ for k, (cxy, ang) in enumerate((((150, 400), 0), ((600, 50), 0), ((1100, 400), 0
     CASES.append(dict(corral_xy=cxy, sheep_xy=(sx, sy), sheep_th=180,
                       shep_xy=(sx + 15 * PPC * math.cos(math.radians(ang)), sy), shep_th=180))
 CASES.append(dict(corral_xy=(100, 100), sheep_xy=(600, 400), sheep_th=0, shep_xy=(600, 400 + 21 * PPC),
-                  shep_th=-90, walk=True, secs=60))                       # encostado de lado, ela a andar
+                  shep_th=-90, walk=True, secs=60))                       # Side contact while the sheep moves
 CASES.append(dict(corral_xy=(150, 150), sheep_xy=(700, 500), sheep_th=90, shep_xy=(200, 600), shep_th=0,
                   walk=True))                                              # caca de longe
-for seed in range(6):                                                      # com falhas de camara
+for seed in range(6):                                                      # Simulate camera frame drops
     CASES.append(dict(corral_xy=(150, 400), sheep_xy=(600, 400), sheep_th=0, shep_xy=(800, 300),
                       shep_th=180, drop=0.15, seed=seed, walk=True))
 if __name__ == "__main__":

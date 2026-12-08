@@ -1,5 +1,5 @@
 # Autonomous Multi-Class Robotic Shepherding with Thymio II
-**Course:** Mobile Robots | **Group:** One.dollar
+**Course:** Robôs Móveis | **Group:** One.dollar
 **Members:** Duarte Fernandes (55327), Kaisheng Li (60284), Jiayi Li (62244)
 
 A shepherd Thymio, driven by a PC with an overhead phone camera, captures free-roaming
@@ -8,7 +8,7 @@ corral, green sheep to the green corral). Shepherd and sheep talk over the Thymi
 infrared proximity communication; each sheep reports its own class in every reply.
 
 - Report: _link to be added_
-- Demonstration video: _link to be added_
+- Demonstration video: (https://drive.google.com/file/d/1f-v0GD-8rpeoUAFFnMCHMrwYSETbOvc8/view?usp=sharing)
 
 ## Repository structure
 
